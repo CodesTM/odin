@@ -174,7 +174,15 @@ class MCPHub:
             raise RuntimeError(" ".join(content_parts) or f"Tool '{tool_name}' returned error.")
 
         if "structuredContent" in result and result["structuredContent"] is not None:
-            return result["structuredContent"]
+            sc = result["structuredContent"]
+            if (
+                isinstance(sc, dict)
+                and len(sc) == 1
+                and "result" in sc
+                and isinstance(sc["result"], list)
+            ):
+                return sc["result"]
+            return sc
 
         texts = [c.get("text", "") for c in result.get("content", []) if isinstance(c, dict)]
         joined = "\n".join(t for t in texts if t).strip()
