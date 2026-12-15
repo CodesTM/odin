@@ -16,13 +16,35 @@ import secrets
 import unicodedata
 from typing import Any, Awaitable, Callable
 
-from odin.huginn import _extract_disk_stats
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 
 logger = logging.getLogger("odin.loki")
 
 SendPlanFn = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def _extract_disk_stats(overview: dict[str, Any]) -> dict[str, float | None]:
+    """Extract root SSD and MergerFS pool disk metrics from Radarr/Sonarr overview."""
+    ssd_free = ssd_total = pool_free = pool_total = None
+    services = overview.get("services") or {}
+    for key in ("radarr", "sonarr"):
+        svc = services.get(key) or {}
+        summary = svc.get("summary") or {}
+        for d in summary.get("diskspace") or []:
+            path = str(d.get("path") or "")
+            if path == "/" and ssd_total is None:
+                ssd_free = d.get("free_gb")
+                ssd_total = d.get("total_gb")
+            if (path in ("/movies", "/tv", "/downloads") or path.startswith("/downloads")) and pool_total is None:
+                pool_free = d.get("free_gb")
+                pool_total = d.get("total_gb")
+    return {
+        "ssd_free_gb": ssd_free,
+        "ssd_total_gb": ssd_total,
+        "pool_free_gb": pool_free,
+        "pool_total_gb": pool_total,
+    }
 
 
 def _norm(text: str) -> str:
