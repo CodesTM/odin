@@ -164,11 +164,24 @@ class LokiCleaner:
         matched_series: list[dict[str, Any]] = []
         matched_torrents: list[dict[str, Any]] = []
 
-        # 1. Search Radarr library
+        # 0. Build bilingual search terms (original query + English/canonical titles via Seerr/TMDB)
+        bilingual_terms: list[str] = [q]
+        try:
+            seerr_hits = await self.mcp.call_tool("seerr_search", {"query": q, "limit": 3})
+            if isinstance(seerr_hits, list):
+                for h in seerr_hits[:2]:
+                    t = str(h.get("title") or "").strip()
+                    if t and _norm(t) != _norm(q) and t not in bilingual_terms:
+                        bilingual_terms.append(t)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 1. Search Radarr library (matches Hungarian OR English canonical title)
         try:
             r_lib = await self.mcp.call_tool("radarr_library", {"limit": 500})
             for m in r_lib.get("movies") or []:
-                if _tokens_match(q, str(m.get("title") or "")):
+                mtitle = str(m.get("title") or "")
+                if any(_tokens_match(term, mtitle) for term in bilingual_terms):
                     matched_movies.append(
                         {
                             "id": m["id"],
@@ -180,11 +193,12 @@ class LokiCleaner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Loki Radarr lookup failed: %s", exc)
 
-        # 2. Search Sonarr library
+        # 2. Search Sonarr library (matches Hungarian OR English canonical title)
         try:
             s_lib = await self.mcp.call_tool("sonarr_library", {"limit": 200})
             for s in s_lib.get("series") or []:
-                if _tokens_match(q, str(s.get("title") or "")):
+                stitle = str(s.get("title") or "")
+                if any(_tokens_match(term, stitle) for term in bilingual_terms):
                     matched_series.append(
                         {
                             "id": s["id"],
@@ -197,8 +211,8 @@ class LokiCleaner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Loki Sonarr lookup failed: %s", exc)
 
-        # 3. Search qBittorrent torrents matching EITHER the query OR any matched Arr title!
-        search_terms = [q]
+        # 3. Search qBittorrent torrents matching query, bilingual canonical titles, OR matched Arr titles
+        search_terms = list(bilingual_terms)
         search_terms.extend(m["title"] for m in matched_movies)
         search_terms.extend(s["title"] for s in matched_series)
 
