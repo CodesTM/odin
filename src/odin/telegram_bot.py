@@ -619,11 +619,14 @@ class OdinTelegramBot:
             if resolved["media_type"] == "tv":
                 await self._show_season_picker(chat_id, None, tok)
             else:
-                if resolved["library_status"] == "available":
-                    await self.send_message(
-                        chat_id,
-                        f"✅ <b>{html.escape(resolved['title'])} ({resolved['year']})</b> már fent van a RavenFlix-en!",
-                    )
+                exists_msg = await self._check_movie_already_exists(
+                    tmdb_id=resolved["tmdb_id"],
+                    title=resolved["title"],
+                    year=resolved["year"],
+                    seerr_status=resolved["library_status"],
+                )
+                if exists_msg:
+                    await self.send_message(chat_id, exists_msg)
                     return
                 await self._show_quality_picker(chat_id, None, tok)
             return
@@ -894,16 +897,19 @@ class OdinTelegramBot:
             if not state:
                 await self.send_message(chat_id, "⏳ Ez a keresés lejárt, kérlek keress rá újra!")
                 return
-            if state["media_type"] == "movie" and state["library_status"] == "available":
-                await self.edit_message(
-                    chat_id, msg_id,
-                    f"✅ <b>{html.escape(state['title'])} ({state['year']})</b> már fent van a RavenFlix-en!",
+            if state["media_type"] == "movie":
+                exists_msg = await self._check_movie_already_exists(
+                    tmdb_id=state["tmdb_id"],
+                    title=state["title"],
+                    year=state["year"],
+                    seerr_status=state["library_status"],
                 )
-                return
-            if state["media_type"] == "tv":
-                await self._show_season_picker(chat_id, msg_id, tok)
-            else:
+                if exists_msg:
+                    await self.edit_message(chat_id, msg_id, exists_msg)
+                    return
                 await self._show_quality_picker(chat_id, msg_id, tok)
+                return
+            await self._show_season_picker(chat_id, msg_id, tok)
             return
 
         # Step 2a: Toggle a TV season (`ws:<tok>:<season_num>`)
@@ -1425,6 +1431,49 @@ class OdinTelegramBot:
             "\n".join(lines),
             reply_markup={"inline_keyboard": buttons},
         )
+
+    async def _check_movie_already_exists(
+        self, *, tmdb_id: int, title: str, year: str, seerr_status: str
+    ) -> str | None:
+        """3-source live duplicate guard (Seerr + Plex + Radarr) so manually downloaded movies are never re-downloaded."""
+        if seerr_status == "available":
+            return f"✅ <b>{html.escape(title)} ({html.escape(year)})</b> már fent van a RavenFlix-en!"
+        if seerr_status in ("processing", "pending"):
+            return f"⏳ <b>{html.escape(title)} ({html.escape(year)})</b> már be van kérve és feldolgozás/letöltés alatt van!"
+
+        from odin.loki import _norm
+
+        # 1. Check live Plex library (matches localized HU titles via Plex's originalTitle index too!)
+        try:
+            plex_hits = await self.mcp.call_tool("plex_search", {"query": title})
+            for item in plex_hits if isinstance(plex_hits, list) else []:
+                if item.get("type") != "movie":
+                    continue
+                p_year = str(item.get("year") or "")
+                p_title = str(item.get("title") or "")
+                if (year and p_year == year) or (_norm(p_title) == _norm(title)):
+                    return (
+                        f"✅ <b>{html.escape(title)} ({html.escape(year)})</b> már fent van a RavenFlix-en "
+                        f"(Plex: <i>{html.escape(p_title)}</i>)! Nem kell újra letölteni."
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 2. Check live Radarr library by exact TMDB ID
+        try:
+            r_lib = await self.mcp.call_tool("radarr_library", {"limit": 500})
+            for m in (r_lib.get("movies") if isinstance(r_lib, dict) else []) or []:
+                if int(m.get("tmdb_id") or 0) == int(tmdb_id):
+                    if m.get("has_file"):
+                        return (
+                            f"✅ <b>{html.escape(title)} ({html.escape(year)})</b> már fent van a szerveren "
+                            f"({m.get('size_on_disk_gb', 0)} GB)!"
+                        )
+                    return f"⏳ <b>{html.escape(title)} ({html.escape(year)})</b> már bent van Radarrban, letöltésre vár!"
+        except Exception:  # noqa: BLE001
+            pass
+
+        return None
 
     async def _get_pool_free_gb(self) -> float | None:
         try:
