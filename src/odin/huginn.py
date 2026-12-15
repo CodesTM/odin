@@ -25,6 +25,7 @@ logger = logging.getLogger("odin.huginn")
 
 NotifierFn = Callable[[str], Awaitable[None]]
 UserNotifyFn = Callable[[int, str], Awaitable[Any]]
+PackRescueFn = Callable[[str, str, list[dict[str, Any]]], Awaitable[None]]
 
 
 def _extract_disk_stats(overview: dict[str, Any]) -> dict[str, float | None]:
@@ -61,6 +62,7 @@ class HuginnSentinel:
         brain: OdinBrain,
         notify_admins: NotifierFn,
         notify_user: UserNotifyFn | None = None,
+        notify_pack_rescue: PackRescueFn | None = None,
     ) -> None:
         self.settings = settings
         self.mcp = mcp_hub
@@ -68,6 +70,7 @@ class HuginnSentinel:
         self.brain = brain
         self._notify_admins = notify_admins
         self._notify_user = notify_user
+        self._notify_pack_rescue = notify_pack_rescue
         self._stop_event = asyncio.Event()
         self._last_alert_ts: dict[str, float] = {}
         self._http = httpx.AsyncClient(timeout=20.0)
@@ -214,6 +217,40 @@ class HuginnSentinel:
                         extra_info = f" ({eps} rész)"
 
             if not ready:
+                # Auto-rescue: if a TV request is >= 10 min old with 0 episodes & 0 active downloads,
+                # check Prowlarr for multi-season packs (S01-S04) that Sonarr ignores!
+                if (
+                    req["media_type"] == "tv"
+                    and self._notify_pack_rescue is not None
+                    and not self.memory.get_kv(f"pack_rescued:{req['id']}")
+                ):
+                    s = series_by_norm.get(_norm(req["title"]))
+                    sid = int(s.get("id") or 0) if s else 0
+                    eps = int(s.get("episodes_on_disk") or 0) if s else 0
+                    if eps == 0 and sid not in active_sonarr_ids:
+                        try:
+                            created_dt = datetime.fromisoformat(str(req["created_at"]))
+                            age_sec = (datetime.now(created_dt.tzinfo) - created_dt).total_seconds()
+                        except Exception:  # noqa: BLE001
+                            age_sec = 0
+                        if 600 <= age_sec <= 86400:
+                            self.memory.set_kv(f"pack_rescued:{req['id']}", True)
+                            try:
+                                packs = await self.mcp.call_tool(
+                                    "prowlarr_search",
+                                    {
+                                        "query": req["title"],
+                                        "limit": 6,
+                                        "categories": [5000],
+                                        "multi_season_only": True,
+                                    },
+                                )
+                                if isinstance(packs, list) and packs:
+                                    await self._notify_pack_rescue(
+                                        req["title"], req["requester_name"], packs
+                                    )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("Auto pack rescue check failed for %s: %s", req["title"], exc)
                 continue
 
             self.memory.mark_media_request_status(req["id"], "available")

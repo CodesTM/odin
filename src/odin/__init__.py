@@ -1,3 +1,3 @@
 """Odin 1.0 Homelab Master Agent."""
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"

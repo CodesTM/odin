@@ -42,6 +42,7 @@ def build_odin_app(settings: OdinSettings) -> FastAPI:
         brain,
         notify_admins=telegram_bot.notify_admins,
         notify_user=telegram_bot.send_message,
+        notify_pack_rescue=telegram_bot.send_pack_rescue_offer,
     )
     telegram_bot.attach_huginn(huginn)
 

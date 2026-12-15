@@ -22,12 +22,13 @@ logger = logging.getLogger("odin.llm")
 
 MAX_TOOL_ROUNDS = 8
 
-# Destructive MCP tools are NEVER callable directly by the LLM; all deletions go via Loki!
+# Destructive or high-impact MCP tools are NEVER callable directly by the LLM; gated via Loki / Admin buttons!
 BLOCKED_DIRECT_MCP_TOOLS = frozenset(
     {
         "radarr_delete_movie",
         "sonarr_delete_series",
         "qbit_delete_torrents",
+        "prowlarr_grab_to_qbit",
         "remove_app",
     }
 )

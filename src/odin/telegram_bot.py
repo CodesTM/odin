@@ -283,8 +283,9 @@ class OdinTelegramBot:
         if cmd_lower in ("/start", "/help"):
             await self.send_message(
                 chat_id,
-                "🦉 <b>ODIN 1.4 — Admin Parancsok</b>\n\n"
+                "🦉 <b>ODIN 1.6 — Admin Parancsok</b>\n\n"
                 "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (okos keresés + typo javítás)\n"
+                "• <code>/pack &lt;sorozatnév&gt;</code> — nCore/Prowlarr több évados pack kereső (S01-S04 → qBit <code>tv</code>)\n"
                 "• <code>/requests</code> — Ki mit kért napló | <code>/myrequests</code> — Saját kéréseid\n"
                 "• <code>/loki</code> — Tárhely audit | <code>/loki &lt;cím&gt;</code> — Törlési terv | <code>/loki missing</code>\n"
                 "• <code>/brief</code> vagy <code>/status</code> — Azonnali élő briefing\n"
@@ -296,6 +297,17 @@ class OdinTelegramBot:
                 "• <code>/clear</code> — Chat előzmény törlése\n\n"
                 "💬 Bármilyen más üzenettel közvetlenül chatelhetsz Odin AI agyával!",
             )
+            return
+
+        if cmd_lower == "/pack":
+            query = text[len("/pack") :].strip()
+            if not query:
+                await self.send_message(
+                    chat_id,
+                    "Használat: <code>/pack Breaking Bad</code> — megkeresi az nCore/Prowlarr S01-S0X packokat és 1 kattintással bedobja qBittorrentbe (<code>tv</code> kategória).",
+                )
+                return
+            await self._start_pack_search(chat_id, query)
             return
 
         if cmd_lower in ("/requests", "/keresek"):
@@ -1113,6 +1125,64 @@ class OdinTelegramBot:
                 await self._send_admin_approval_prompt(req_id, state, user_record, profile_name)
             return
 
+        # Multi-season pack grab callback (`pack_go:<tok>`) — Admin ONLY
+        if data.startswith("pack_go:") and user_record["role"] == "admin":
+            tok = data.split(":", 1)[1]
+            p_state = self._wizard.pop(tok, None)
+            if not p_state:
+                await self.send_message(chat_id, "⏳ Ez a pack ajánlat lejárt — futtass új <code>/pack</code> keresést!")
+                return
+            size_gb = float(p_state.get("size_gb") or 0.0)
+            pool_free = await self._get_pool_free_gb()
+            if pool_free is not None and size_gb > 0 and size_gb > (pool_free - 20.0):
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"⚠️ <b>Túl nagy a pack a jelenlegi tárhelyhez!</b>\n"
+                    f"Pack mérete: <b>{size_gb:.1f} GB</b> | Szabad hely: <b>{pool_free:.1f} GB</b>\n"
+                    "Futtass előbb <code>/loki</code> takarítást, vagy válassz kisebb (pl. 1080p) kiadást!",
+                )
+                return
+            await self.edit_message(
+                chat_id,
+                msg_id,
+                f"⬇️ <b>Pack letöltés indítása...</b>\n<code>{html.escape(p_state['title'][:120])}</code>",
+            )
+            try:
+                await self.mcp.call_tool(
+                    "prowlarr_grab_to_qbit",
+                    {
+                        "indexer_id": int(p_state["indexer_id"]),
+                        "guid": str(p_state["guid"]),
+                        "title": str(p_state["title"]),
+                        "category": "tv",
+                        "sequential": True,
+                    },
+                )
+                self.memory.log_incident(
+                    severity="info",
+                    source="pack_rescue",
+                    title=f"Multi-season pack elindítva: {p_state['title'][:80]}",
+                    details=f"{size_gb:.1f} GB · {p_state.get('seeders', 0)} seeder · category=tv · sequential=true",
+                    action_taken=f"Admin {uid} indította",
+                )
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"✅ <b>Multi-season pack bedobva qBittorrentbe!</b>\n"
+                    f"📦 <code>{html.escape(p_state['title'])}</code>\n"
+                    f"💾 Méret: <b>{size_gb:.1f} GB</b> | Kategória: <code>tv</code> | <b>Sequential: BE</b>\n"
+                    "Amint kész, Sonarr automatikusan látja (vagy Manual Importtal 2 kattintással behúzható)!",
+                )
+            except Exception as exc:  # noqa: BLE001
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"❌ Nem sikerült elindítani a packot: <code>{html.escape(str(exc)[:300])}</code>\n"
+                    "(Ha régebbi volt az üzenet, futtass újra <code>/pack</code> keresést!)",
+                )
+            return
+
         # Loki delete plan confirmation callbacks (`loki_go:<id>` / `loki_no:<id>`)
         if (data.startswith("loki_go:") or data.startswith("loki_no:")) and user_record["role"] == "admin":
             action, plan_id = data.split(":", 1)
@@ -1264,6 +1334,97 @@ class OdinTelegramBot:
                     f"⚠️ <b>Seerr beküldési hiba ({html.escape(requester_name)} — {html.escape(title)}):</b>\n"
                     f"<code>{html.escape(str(exc)[:300])}</code>"
                 )
+
+    async def _start_pack_search(self, chat_id: int, query: str) -> None:
+        """Search Prowlarr for TV multi-season / complete packs (S01-S04) and show 1-tap qBit grab buttons."""
+        await self.send_message(chat_id, f"📦 Multi-season pack keresése Prowlarrban: <b>{html.escape(query)}</b>...")
+        packs: list[dict[str, Any]] = []
+        search_terms = [query]
+        try:
+            seerr_hits = await self.mcp.call_tool("seerr_search", {"query": query, "limit": 2})
+            for h in seerr_hits if isinstance(seerr_hits, list) else []:
+                t = str(h.get("title") or "").strip()
+                if h.get("media_type") == "tv" and t and t.lower() != query.lower():
+                    search_terms.append(t)
+        except Exception:  # noqa: BLE001
+            pass
+
+        seen_guids: set[str] = set()
+        for term in search_terms[:2]:
+            try:
+                res = await self.mcp.call_tool(
+                    "prowlarr_search",
+                    {"query": term, "limit": 10, "categories": [5000], "multi_season_only": True},
+                )
+                for p in res if isinstance(res, list) else []:
+                    g = str(p.get("guid") or "")
+                    if g and g not in seen_guids:
+                        seen_guids.add(g)
+                        packs.append(p)
+            except Exception as exc:  # noqa: BLE001
+                await self.send_message(chat_id, f"❌ Prowlarr keresési hiba: {html.escape(str(exc)[:250])}")
+                return
+
+        if not packs:
+            await self.send_message(
+                chat_id,
+                f"🔍 Nem találtam több évados (S01-S0X / Complete) packot erre: <i>{html.escape(query)}</i>.",
+            )
+            return
+
+        await self._send_pack_buttons(
+            chat_id=chat_id,
+            header=f"📦 <b>Multi-Season Pack találatok:</b> <code>{html.escape(query)}</code>",
+            packs=packs[:6],
+        )
+
+    async def send_pack_rescue_offer(
+        self, title: str, requester_name: str, packs: list[dict[str, Any]]
+    ) -> None:
+        """Called by Huginn when Sonarr found 0 downloads for a TV request but Prowlarr has multi-season packs."""
+        header = (
+            f"📦 <b>MULTI-SEASON PACK MENTŐ!</b>\n"
+            f"Sonarr nem talált egyes évadokat ehhez: <b>{html.escape(title)}</b> "
+            f"<i>({html.escape(requester_name)} kérése)</i>\n"
+            "Prowlarr viszont talált teljes/több évados packot nCore-on:"
+        )
+        for admin_id in self.memory.get_admin_ids():
+            await self._send_pack_buttons(chat_id=admin_id, header=header, packs=packs[:5])
+
+    async def _send_pack_buttons(
+        self, *, chat_id: int, header: str, packs: list[dict[str, Any]]
+    ) -> None:
+        pool_free = await self._get_pool_free_gb()
+        lines = [header]
+        if pool_free is not None:
+            lines.append(f"💾 Szabad tárhely a poolon: <b>{pool_free:.1f} GB</b>")
+        lines.append("")
+
+        buttons: list[list[dict[str, str]]] = []
+        for idx, p in enumerate(packs, 1):
+            sz = float(p.get("size_gb") or 0.0)
+            seeds = int(p.get("seeders") or 0)
+            title = str(p.get("title") or "Ismeretlen")
+            too_big = pool_free is not None and sz > (pool_free - 20.0)
+            warn = " ⚠️ (TÚL NAGY!)" if too_big else ""
+            lines.append(f"<b>{idx}.</b> <code>{html.escape(title)}</code>\n   💾 <b>{sz:.1f} GB</b> · 🌱 {seeds} seeder{warn}")
+            tok = self._new_wizard_token(
+                {
+                    "indexer_id": p.get("indexer_id"),
+                    "guid": p.get("guid"),
+                    "title": title,
+                    "size_gb": sz,
+                    "seeders": seeds,
+                }
+            )
+            btn_label = f"⬇️ #{idx} ({sz:.1f} GB · {seeds}🌱) {title[:26]}"[:60]
+            buttons.append([{"text": btn_label, "callback_data": f"pack_go:{tok}"}])
+
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup={"inline_keyboard": buttons},
+        )
 
     async def _get_pool_free_gb(self) -> float | None:
         try:
