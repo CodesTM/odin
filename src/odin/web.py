@@ -278,6 +278,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card wide">
+    <h2>
+      <span>🎬 Kérések naplója (Ki mit kért)</span>
+      <div class="badges" id="reqStatsBadges"></div>
+    </h2>
+    <div class="list" id="reqList"></div>
+  </section>
+
+  <section class="card wide">
     <h2>📜 Huginn Incidens-napló</h2>
     <div class="list" id="incList"></div>
   </section>
@@ -292,8 +300,8 @@ async function api(path, opts = {}) {
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 async function loadAll() {
-  const [st, ov, mems, users, incs, loki] = await Promise.all([
-    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans')
+  const [st, ov, mems, users, incs, loki, reqs] = await Promise.all([
+    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans'), api('/api/requests')
   ]);
 
   document.getElementById('headerBadges').innerHTML = `
@@ -339,6 +347,17 @@ async function loadAll() {
   document.getElementById('lokiList').innerHTML = (loki.plans || []).map(p =>
     `<div class="item"><div><b>#${esc(p.plan_id)} ${esc(p.query)}</b> (~${p.estimated_freed_gb} GB)<div class="sub">${(p.movies||[]).length} film · ${(p.series||[]).length} sorozat · ${(p.torrents||[]).length} torrent</div></div><div class="row"><button class="danger" onclick="lokiExec('${esc(p.plan_id)}')">🔥 Törölheted</button><button class="sec" onclick="lokiCancel('${esc(p.plan_id)}')">Mégse</button></div></div>`
   ).join('') || '<div class="item"><span class="sub">Loki láncra van verve — nincs függő törlési terv.</span></div>';
+
+  document.getElementById('reqStatsBadges').innerHTML = (reqs.stats || []).map(s =>
+    `<span class="badge ok">${esc(s.requester_name)}: ${s.total} db</span>`
+  ).join('');
+
+  document.getElementById('reqList').innerHTML = (reqs.requests || []).map(r => {
+    const icon = r.media_type === 'movie' ? '🎬' : '📺';
+    const sTxt = (r.media_type === 'tv' && r.seasons && r.seasons.length)
+      ? ` · Évadok: ${Array.isArray(r.seasons) ? r.seasons.join(', ') : r.seasons}` : '';
+    return `<div class="item"><div><b>${icon} ${esc(r.title)} (${esc(r.year)})</b> — <span style="color:var(--accent)">${esc(r.requester_name)}</span><div class="sub">${esc(r.profile_name || 'Alap')}${esc(sTxt)} · ${esc((r.created_at||'').slice(0,16).replace('T',' '))}</div></div><span class="badge">${esc(r.status)}</span></div>`;
+  }).join('') || '<div class="item"><span class="sub">Még nincs rögzített Seerr kérés.</span></div>';
 
   document.getElementById('incList').innerHTML = (incs.incidents || []).map(i =>
     `<div class="item"><div><b>[${esc(i.severity)}] ${esc(i.title)}</b><div class="sub">${esc(i.created_at)} · ${esc(i.action_taken||i.details)}</div></div></div>`
@@ -583,6 +602,13 @@ def create_web_app(
     @app.get("/api/incidents", dependencies=[Depends(require_auth)])
     async def api_incidents(limit: int = 30) -> dict[str, Any]:
         return {"incidents": memory.list_incidents(limit=limit)}
+
+    @app.get("/api/requests", dependencies=[Depends(require_auth)])
+    async def api_requests(limit: int = 50) -> dict[str, Any]:
+        return {
+            "stats": memory.request_stats_by_user(),
+            "requests": memory.list_media_requests(limit=limit),
+        }
 
     @app.post("/api/actions/brief", dependencies=[Depends(require_auth)])
     async def api_run_brief(send_telegram: bool = False) -> dict[str, Any]:

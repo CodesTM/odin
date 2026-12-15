@@ -85,6 +85,19 @@ BUILTIN_MUNINN_TOOLS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
+        "name": "muninn_list_requests",
+        "description": "List media requests submitted via Ratatoskr (tracks who requested each movie/TV show and per-user totals).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Max number of recent requests to return (default 30).",
+                }
+            },
+        },
+    },
+    {
         "name": "muninn_forget",
         "description": "Delete a saved memory item from Muninn by its numeric ID.",
         "parameters": {
@@ -231,6 +244,12 @@ class OdinBrain:
             )
         if name == "muninn_list_memories":
             return self.memory.list_memories()
+        if name == "muninn_list_requests":
+            lim = max(1, min(int(args.get("limit") or 30), 100))
+            return {
+                "stats": self.memory.request_stats_by_user(),
+                "requests": self.memory.list_media_requests(limit=lim),
+            }
         if name == "muninn_forget":
             ok = self.memory.delete_memory(int(args["memory_id"]))
             return {"deleted": ok, "memory_id": args["memory_id"]}
@@ -435,3 +454,68 @@ class OdinBrain:
                 )
 
         return "Elértem a maximális eszköz-hívási kört erre a kérdésre."
+
+    async def suggest_media_titles(self, raw_query: str) -> list[str]:
+        """Fast 1-shot LLM typo/title correction returning up to 3 exact movie/TV titles."""
+        if not self.settings.llm_enabled or not raw_query.strip():
+            return []
+        prompt = (
+            "The user searched for a movie or TV series, possibly with typos, missing accents, "
+            "Hungarian/English mix, or extra quality/format words.\n"
+            f"Query: {raw_query.strip()!r}\n"
+            "Return ONLY a JSON array of up to 3 most likely exact official English movie/TV titles "
+            "(no markdown, no explanation). Example: [\"The Green Mile\"]"
+        )
+        try:
+            if self.settings.llm_provider.lower() == "gemini":
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{self.settings.llm_model}:generateContent"
+                )
+                resp = await self._client.post(
+                    url,
+                    params={"key": self.settings.llm_api_key},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 120},
+                    },
+                )
+                if resp.status_code >= 400:
+                    return []
+                cands = resp.json().get("candidates") or []
+                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                raw_text = "".join(p.get("text", "") for p in parts).strip()
+            else:
+                base = self.settings.llm_base_url.rstrip("/") or "https://api.openai.com/v1"
+                headers = {"Content-Type": "application/json"}
+                if self.settings.llm_api_key:
+                    headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+                resp = await self._client.post(
+                    f"{base}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": self.settings.llm_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 120,
+                    },
+                )
+                if resp.status_code >= 400:
+                    return []
+                raw_text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+
+            cleaned = raw_text.strip()
+            if "```" in cleaned:
+                cleaned = cleaned.split("```")[1]
+                if cleaned.lower().startswith("json"):
+                    cleaned = cleaned[4:]
+                cleaned = cleaned.strip()
+            start = cleaned.find("[")
+            end = cleaned.rfind("]")
+            if start != -1 and end != -1 and end > start:
+                parsed = json.loads(cleaned[start : end + 1])
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()][:3]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Title suggestion fallback error: %s", exc)
+        return []

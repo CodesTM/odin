@@ -29,6 +29,55 @@ logger = logging.getLogger("odin.telegram")
 
 IMDB_ID_RE = re.compile(r"\b(tt\d{6,10})\b", re.IGNORECASE)
 
+QUALITY_HINT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("4k", re.compile(r"\b(?:4k|2160p?|uhd|ultra\s*hd)\b", re.IGNORECASE)),
+    ("1080p", re.compile(r"\b(?:1080p?|full\s*hd|fhd)\b", re.IGNORECASE)),
+    ("720p", re.compile(r"\b(?:720p?)\b", re.IGNORECASE)),
+    ("sd", re.compile(r"\b(?:480p?|sd)\b", re.IGNORECASE)),
+]
+
+NOISE_PHRASE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:ultra\s*hd|full\s*hd|blu-?ray|web-?dl|webrip|hdr10\+?|dovi|dolby\s*vision)\b|"
+    r"\b(?:4k|2160p?|1080p?|720p?|480p?|uhd|fhd|hd|sd|remux|hevc|x265|x264|h\.?265|h\.?264|av1)\b|"
+    r"\b(?:hun|hungarian|szinkronos|szinkron|magyarul|magyar|feliratos|felirat|sub|dub)\b|"
+    r"\b(?:töltsd\s+le|toldsd\s+le|szerezd\s+be|kérem|kerem|kérném|kernem|filmet|sorozatot|please|download)\b|"
+    r"\b(?:s\d{1,2}(?:\s*-\s*s?\d{1,2})?|\d{1,2}\s*(?:-\s*\d{1,2})?\.?\s*(?:évad|evad|season)s?)\b"
+    r")"
+)
+
+
+def _clean_request_query(raw: str) -> tuple[str, str | None]:
+    """Strip quality/codec/language/filler tokens from a media search query and extract quality hint."""
+    text = raw.strip()
+    quality_hint: str | None = None
+    for hint, pat in QUALITY_HINT_PATTERNS:
+        if pat.search(text):
+            quality_hint = hint
+            break
+    stripped = NOISE_PHRASE_RE.sub(" ", text)
+    stripped = re.sub(r"[\[\]()|,;]+", " ", stripped)
+    stripped = re.sub(r"\s+", " ", stripped).strip(" -–—:")
+    # Safety: never erase the entire title (e.g. if someone searched literally "HD")
+    if len(stripped) >= 2:
+        return stripped, quality_hint
+    return text, quality_hint
+
+
+def _profile_matches_hint(profile_name: str, hint: str | None) -> bool:
+    if not hint:
+        return False
+    low = profile_name.lower()
+    if hint == "4k":
+        return "ultra" in low or "4k" in low or "2160" in low
+    if hint == "1080p":
+        return "1080" in low
+    if hint == "720p":
+        return "720" in low and "1080" not in low
+    if hint == "sd":
+        return low == "sd" or "480" in low
+    return False
+
 
 class OdinTelegramBot:
     """Async Telegram Bot API client with RBAC and multi-step Seerr wizard."""
@@ -190,23 +239,28 @@ class OdinTelegramBot:
         # REQUESTER ROLE: Strictly limited to Seerr search & request!
         # --------------------------------------------------------------
         if role == "requester":
-            if text.startswith("/start") or text.startswith("/help"):
+            cmd_req = text.split()[0].lower()
+            if cmd_req in ("/start", "/help"):
                 await self.send_message(
                     chat_id,
                     "🎬 <b>Szia! Én vagyok Ratatoskr (RavenFlix Kérő Bot).</b>\n\n"
-                    "Dobj be egy <b>IMDb linket</b> (pl. <code>https://www.imdb.com/title/tt...</code>) "
-                    "vagy írd be simán a film/sorozat címét!\n"
-                    "Sorozatnál ki tudod választani az évadokat, utána pedig a minőséget is.",
+                    "Dobj be egy <b>IMDb linket</b> vagy írd be simán a film/sorozat címét "
+                    "(magyarul vagy angolul — a minőséget majd gombokkal tudod kiválasztani)!\n\n"
+                    "• <code>/myrequests</code> — Saját eddigi kéréseid listája",
                 )
+                return
+            if cmd_req in ("/myrequests", "/kereseim"):
+                await self._send_user_requests(chat_id, uid, only_mine=True)
                 return
             query = text[len("/request") :].strip() if text.lower().startswith("/request") else text
             if not query or query.startswith("/"):
                 await self.send_message(
                     chat_id,
-                    "Dobj be egy IMDb linket vagy film/sorozat címet (pl. <code>Fallout</code>)!",
+                    "Dobj be egy IMDb linket vagy film/sorozat címet (pl. <code>The Green Mile</code> vagy <code>Fallout</code>)!",
                 )
                 return
-            await self._start_request_flow(chat_id, uid, display_name, query)
+            effective_name = user_record.get("display_name") or display_name
+            await self._start_request_flow(chat_id, uid, effective_name, query)
             return
 
         # --------------------------------------------------------------
@@ -217,8 +271,9 @@ class OdinTelegramBot:
         if cmd_lower in ("/start", "/help"):
             await self.send_message(
                 chat_id,
-                "🦉 <b>ODIN 1.3 — Admin Parancsok</b>\n\n"
-                "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (évad + minőség választóval!)\n"
+                "🦉 <b>ODIN 1.4 — Admin Parancsok</b>\n\n"
+                "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (okos keresés + typo javítás)\n"
+                "• <code>/requests</code> — Ki mit kért napló | <code>/myrequests</code> — Saját kéréseid\n"
                 "• <code>/loki</code> — Tárhely audit | <code>/loki &lt;cím&gt;</code> — Törlési terv | <code>/loki missing</code>\n"
                 "• <code>/brief</code> vagy <code>/status</code> — Azonnali élő briefing\n"
                 "• <code>/huginn</code> — Azonnali konténer health-check\n"
@@ -229,6 +284,14 @@ class OdinTelegramBot:
                 "• <code>/clear</code> — Chat előzmény törlése\n\n"
                 "💬 Bármilyen más üzenettel közvetlenül chatelhetsz Odin AI agyával!",
             )
+            return
+
+        if cmd_lower in ("/requests", "/keresek"):
+            await self._send_user_requests(chat_id, uid, only_mine=False)
+            return
+
+        if cmd_lower in ("/myrequests", "/kereseim"):
+            await self._send_user_requests(chat_id, uid, only_mine=True)
             return
 
         if cmd_lower in ("/brief", "/status"):
@@ -469,6 +532,42 @@ class OdinTelegramBot:
 
         return None
 
+    async def _send_user_requests(self, chat_id: int, uid: int, *, only_mine: bool) -> None:
+        items = self.memory.list_media_requests(telegram_id=uid if only_mine else None, limit=20)
+        if not items:
+            msg = "Még nincs rögzített saját kérésed." if only_mine else "Még nincs rögzített Seerr kérés."
+            await self.send_message(chat_id, f"📋 {msg}")
+            return
+
+        lines: list[str] = []
+        if only_mine:
+            lines.append("🎬 <b>Saját eddigi kéréseid:</b>")
+        else:
+            stats = self.memory.request_stats_by_user()
+            lines.append("📋 <b>RavenFlix Kérések (Ki mit kért)</b>")
+            if stats:
+                summary = " | ".join(
+                    f"<b>{html.escape(s['requester_name'])}</b>: {s['total']} db" for s in stats
+                )
+                lines.append(f"👥 Összesítés: {summary}\n")
+
+        for r in items:
+            icon = "🎬" if r["media_type"] == "movie" else "📺"
+            who = "" if only_mine else f"<b>{html.escape(r['requester_name'])}</b> · "
+            seasons_val = r.get("seasons")
+            s_txt = ""
+            if r["media_type"] == "tv" and seasons_val:
+                if isinstance(seasons_val, list):
+                    s_txt = f" [S{','.join(str(x) for x in seasons_val)}]"
+                elif seasons_val == "all":
+                    s_txt = " [összes]"
+            prof = f" · {html.escape(r['profile_name'])}" if r.get("profile_name") else ""
+            date_s = str(r.get("created_at") or "")[:10]
+            lines.append(
+                f"• {icon} {who}{html.escape(r['title'])} ({html.escape(r['year'])}){s_txt}{prof} <i>({date_s})</i>"
+            )
+        await self.send_message(chat_id, "\n".join(lines))
+
     async def _start_request_flow(
         self, chat_id: int, uid: int, display_name: str, query: str
     ) -> None:
@@ -488,6 +587,7 @@ class OdinTelegramBot:
                 "uid": uid,
                 "requester_name": display_name,
                 **resolved,
+                "quality_hint": None,
                 "selected_seasons": [],
                 "all_seasons": [],
             }
@@ -504,15 +604,47 @@ class OdinTelegramBot:
                 await self._show_quality_picker(chat_id, None, tok)
             return
 
+        # Layer 1: Strip quality/codec/language/filler words (e.g. "The green mile 1080p" -> "The green mile")
+        cleaned_query, quality_hint = _clean_request_query(query)
+        corrected_from: str | None = None
+        suggested_titles: list[str] = []
+
         # Standard title search via Seerr
         try:
-            results = await self.mcp.call_tool("seerr_search", {"query": query, "limit": 5})
+            results = await self.mcp.call_tool("seerr_search", {"query": cleaned_query, "limit": 6})
+            results = [r for r in (results if isinstance(results, list) else []) if r.get("media_type") in ("movie", "tv")]
         except Exception as exc:  # noqa: BLE001
             await self.send_message(chat_id, f"❌ Nem sikerült a Seerr keresés: {html.escape(str(exc))}")
             return
 
-        if not results or not isinstance(results, list):
-            await self.send_message(chat_id, f"🔍 Nem találtam találatot erre: <i>{html.escape(query)}</i>")
+        # Layer 2: Automatic typo / fuzzy recovery via Odin LLM when 0 exact hits
+        if not results:
+            suggested_titles = await self.brain.suggest_media_titles(query)
+            seen_keys: set[tuple[str, int]] = set()
+            merged: list[dict[str, Any]] = []
+            for cand_title in suggested_titles:
+                try:
+                    cand_res = await self.mcp.call_tool("seerr_search", {"query": cand_title, "limit": 3})
+                except Exception:  # noqa: BLE001
+                    continue
+                for item in cand_res if isinstance(cand_res, list) else []:
+                    mtype = str(item.get("media_type") or "")
+                    tid = int(item.get("tmdb_id") or 0)
+                    if mtype not in ("movie", "tv") or not tid:
+                        continue
+                    if (mtype, tid) not in seen_keys:
+                        seen_keys.add((mtype, tid))
+                        merged.append(item)
+            if merged:
+                results = merged[:5]
+                corrected_from = query
+
+        if not results:
+            await self.send_message(
+                chat_id,
+                f"🔍 Nem találtam találatot erre: <i>{html.escape(query)}</i>\n"
+                "Tipp: próbáld pontosabb címmel vagy dobj be egy IMDb linket!",
+            )
             return
 
         buttons = []
@@ -535,6 +667,7 @@ class OdinTelegramBot:
                     "title": title,
                     "year": year,
                     "library_status": lib_status,
+                    "quality_hint": quality_hint,
                     "selected_seasons": [],
                     "all_seasons": [],
                 }
@@ -546,9 +679,24 @@ class OdinTelegramBot:
             await self.send_message(chat_id, "Nem találtam kérhető filmet vagy sorozatot.")
             return
 
+        if corrected_from:
+            sugg_lbl = ", ".join(suggested_titles[:2])
+            header = (
+                f"🔎 Erre gondoltál? <i>(„{html.escape(corrected_from)}” → <b>{html.escape(sugg_lbl)}</b>)</i>\n"
+                "Válaszd ki, melyiket szeretnéd:"
+            )
+        elif cleaned_query.lower() != query.strip().lower():
+            hint_note = f" · kért minőség: <b>{quality_hint.upper()}</b>" if quality_hint else ""
+            header = (
+                f"🔍 Találatok erre: <b>{html.escape(cleaned_query)}</b>{hint_note}\n"
+                "Válaszd ki, melyiket szeretnéd:"
+            )
+        else:
+            header = f"🔍 Találatok erre: <b>{html.escape(cleaned_query)}</b>\nVálaszd ki, melyiket szeretnéd:"
+
         await self.send_message(
             chat_id,
-            f"🔍 Találatok erre: <b>{html.escape(query)}</b>\nVálaszd ki, melyiket szeretnéd:",
+            header,
             reply_markup={"inline_keyboard": buttons},
         )
 
@@ -633,13 +781,19 @@ class OdinTelegramBot:
 
         state["profiles"] = {int(p["id"]): str(p["name"]) for p in profiles if "id" in p}
 
+        q_hint = state.get("quality_hint")
         rows: list[list[dict[str, str]]] = []
         if profiles:
             row: list[dict[str, str]] = []
             for p in profiles:
                 pid = int(p["id"])
                 pname = str(p["name"])
-                icon = "✨" if "ultra" in pname.lower() or "4k" in pname.lower() else "🎬"
+                if _profile_matches_hint(pname, q_hint):
+                    icon = "⭐"
+                elif "ultra" in pname.lower() or "4k" in pname.lower():
+                    icon = "✨"
+                else:
+                    icon = "🎬"
                 row.append({"text": f"{icon} {pname}", "callback_data": f"wgo:{tok}:{pid}"})
                 if len(row) == 2:
                     rows.append(row)
@@ -774,6 +928,7 @@ class OdinTelegramBot:
                 await self._submit_to_seerr(
                     chat_id=chat_id,
                     message_id=msg_id,
+                    requester_telegram_id=uid,
                     requester_name=user_record.get("display_name") or state["requester_name"],
                     media_type=state["media_type"],
                     tmdb_id=state["tmdb_id"],
@@ -854,6 +1009,7 @@ class OdinTelegramBot:
                 await self._submit_to_seerr(
                     chat_id=chat_id,
                     message_id=None,
+                    requester_telegram_id=int(req["requester_telegram_id"]),
                     requester_name=req["requester_name"],
                     media_type=req["media_type"],
                     tmdb_id=req["tmdb_id"],
@@ -884,6 +1040,7 @@ class OdinTelegramBot:
         *,
         chat_id: int,
         message_id: int | None,
+        requester_telegram_id: int,
         requester_name: str,
         media_type: str,
         tmdb_id: int,
@@ -912,7 +1069,28 @@ class OdinTelegramBot:
             args["root_folder"] = root_folder
 
         try:
-            await self.mcp.call_tool("seerr_create_request", args)
+            seerr_res = await self.mcp.call_tool("seerr_create_request", args)
+            seerr_req_id = (
+                int(seerr_res["request_id"])
+                if isinstance(seerr_res, dict) and seerr_res.get("request_id") is not None
+                else (
+                    int(seerr_res["id"])
+                    if isinstance(seerr_res, dict) and seerr_res.get("id") is not None
+                    else None
+                )
+            )
+            self.memory.record_media_request(
+                telegram_id=requester_telegram_id,
+                requester_name=requester_name,
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                title=title,
+                year=year,
+                seasons=seasons,
+                profile_id=profile_id,
+                profile_name=profile_name,
+                seerr_request_id=seerr_req_id,
+            )
             season_txt = ""
             if media_type == "tv":
                 if isinstance(seasons, list):

@@ -85,6 +85,22 @@ class MuninnMemory:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS media_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_id INTEGER NOT NULL,
+                    requester_name TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    tmdb_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    year TEXT NOT NULL DEFAULT '',
+                    seasons_json TEXT NOT NULL DEFAULT '[]',
+                    profile_id INTEGER,
+                    profile_name TEXT NOT NULL DEFAULT '',
+                    seerr_request_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'requested',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -346,6 +362,107 @@ class MuninnMemory:
             conn.execute(
                 "UPDATE pending_requests SET status = ? WHERE id = ?", (status, req_id)
             )
+
+    # ------------------------------------------------------------------
+    # Media Request Ownership Log (who requested what — foundation for self-delete)
+    # ------------------------------------------------------------------
+    def record_media_request(
+        self,
+        *,
+        telegram_id: int,
+        requester_name: str,
+        media_type: str,
+        tmdb_id: int,
+        title: str,
+        year: str = "",
+        seasons: list[int] | str | None = None,
+        profile_id: int | None = None,
+        profile_name: str = "",
+        seerr_request_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        seasons_json = json.dumps(seasons if seasons is not None else [])
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO media_requests (
+                    telegram_id, requester_name, media_type, tmdb_id, title, year,
+                    seasons_json, profile_id, profile_name, seerr_request_id, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?)
+                """,
+                (
+                    int(telegram_id),
+                    requester_name.strip() or f"User {telegram_id}",
+                    media_type,
+                    int(tmdb_id),
+                    title.strip(),
+                    year.strip(),
+                    seasons_json,
+                    profile_id,
+                    profile_name.strip(),
+                    seerr_request_id,
+                    now,
+                ),
+            )
+            return {
+                "id": int(cur.lastrowid),
+                "telegram_id": int(telegram_id),
+                "requester_name": requester_name.strip(),
+                "media_type": media_type,
+                "tmdb_id": int(tmdb_id),
+                "title": title.strip(),
+                "year": year.strip(),
+                "seasons": seasons if seasons is not None else [],
+                "profile_id": profile_id,
+                "profile_name": profile_name.strip(),
+                "seerr_request_id": seerr_request_id,
+                "status": "requested",
+                "created_at": now,
+            }
+
+    def list_media_requests(
+        self, *, telegram_id: int | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if telegram_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM media_requests
+                    WHERE telegram_id = ?
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (int(telegram_id), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM media_requests ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["seasons"] = json.loads(d.pop("seasons_json", "[]"))
+            except json.JSONDecodeError:
+                d["seasons"] = []
+            out.append(d)
+        return out
+
+    def request_stats_by_user(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    telegram_id,
+                    MAX(requester_name) AS requester_name,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END) AS movies,
+                    SUM(CASE WHEN media_type = 'tv' THEN 1 ELSE 0 END) AS tv
+                FROM media_requests
+                GROUP BY telegram_id
+                ORDER BY total DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Key-Value State
