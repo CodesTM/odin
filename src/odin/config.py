@@ -63,6 +63,8 @@ class OdinSettings(BaseSettings):
     watchtower_check_time: str = Field(default="04:15")
     immich_release_check_time: str = Field(default="12:00")
     disk_warn_pct: float = Field(default=95.0)
+    min_free_gb_for_request: float = Field(default=50.0)
+    min_free_gb_for_4k: float = Field(default=120.0)
     ssd_warn_pct: float = Field(default=85.0)
 
     @property

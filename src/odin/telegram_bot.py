@@ -21,7 +21,7 @@ import httpx
 from odin.config import OdinSettings
 from odin.huginn import HuginnSentinel
 from odin.llm import OdinBrain
-from odin.loki import LokiCleaner
+from odin.loki import LokiCleaner, _extract_disk_stats
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 
@@ -77,6 +77,18 @@ def _profile_matches_hint(profile_name: str, hint: str | None) -> bool:
     if hint == "sd":
         return low == "sd" or "480" in low
     return False
+
+
+def _friendly_seerr_error(exc: Exception) -> tuple[str, bool]:
+    """Translate raw Seerr/MCP errors into friendly Hungarian text + whether Admin should be alerted."""
+    low = str(exc).lower()
+    if "409" in low or "already requested" in low or "duplicate" in low:
+        return "ℹ️ Ez a film/sorozat már korábban be lett kérve (vagy már letöltés alatt van)!", False
+    if "already available" in low:
+        return "✅ Ez a film/sorozat már fent van a RavenFlix-en!", False
+    if any(k in low for k in ("timed out", "timeout", "connection failed", "502", "503", "unreachable")):
+        return "⚠️ A médiaszerver átmenetileg nem elérhető, próbáld meg pár perc múlva!", True
+    return "❌ Hiba történt a kérés feldolgozása közben. Próbáld meg később, vagy szólj az adminnak!", True
 
 
 class OdinTelegramBot:
@@ -611,17 +623,21 @@ class OdinTelegramBot:
 
         # Standard title search via Seerr
         try:
-            results = await self.mcp.call_tool("seerr_search", {"query": cleaned_query, "limit": 6})
-            results = [r for r in (results if isinstance(results, list) else []) if r.get("media_type") in ("movie", "tv")]
+            raw_results = await self.mcp.call_tool("seerr_search", {"query": cleaned_query, "limit": 6})
+            results = [r for r in (raw_results if isinstance(raw_results, list) else []) if r.get("media_type") in ("movie", "tv")]
         except Exception as exc:  # noqa: BLE001
-            await self.send_message(chat_id, f"❌ Nem sikerült a Seerr keresés: {html.escape(str(exc))}")
+            friendly, alert_admin = _friendly_seerr_error(exc)
+            await self.send_message(chat_id, friendly)
+            if alert_admin:
+                await self.notify_admins(f"⚠️ <b>Seerr keresési hiba ({html.escape(display_name)}):</b> {html.escape(str(exc)[:300])}")
             return
 
-        # Layer 2: Automatic typo / fuzzy recovery via Odin LLM when 0 exact hits
-        if not results:
+        # Layer 2: Automatic typo / fuzzy recovery via Odin LLM when 0 or sparse (<3) hits
+        if len(results) < 3:
             suggested_titles = await self.brain.suggest_media_titles(query)
             seen_keys: set[tuple[str, int]] = set()
             merged: list[dict[str, Any]] = []
+            # Put AI-corrected hits FIRST if raw search had 0 hits, or merge cleanly
             for cand_title in suggested_titles:
                 try:
                     cand_res = await self.mcp.call_tool("seerr_search", {"query": cand_title, "limit": 3})
@@ -635,15 +651,24 @@ class OdinTelegramBot:
                     if (mtype, tid) not in seen_keys:
                         seen_keys.add((mtype, tid))
                         merged.append(item)
-            if merged:
+            for item in results:
+                mtype = str(item.get("media_type") or "")
+                tid = int(item.get("tmdb_id") or 0)
+                if (mtype, tid) not in seen_keys:
+                    seen_keys.add((mtype, tid))
+                    merged.append(item)
+            if merged and (not results or len(merged) > len(results)):
+                if not results:
+                    corrected_from = query
                 results = merged[:5]
-                corrected_from = query
 
         if not results:
             await self.send_message(
                 chat_id,
-                f"🔍 Nem találtam találatot erre: <i>{html.escape(query)}</i>\n"
-                "Tipp: próbáld pontosabb címmel vagy dobj be egy IMDb linket!",
+                f"🔍 Sajnos nem találtam filmet vagy sorozatot erre: <i>{html.escape(query)}</i>\n\n"
+                "💡 <b>Tippek:</b>\n"
+                "• Ellenőrizd az elírásokat (magyar vagy angol címmel is próbálhatod)\n"
+                "• Vagy dobj be közvetlenül egy <b>IMDb linket</b> (pl. <code>https://www.imdb.com/title/tt...</code>)!",
             )
             return
 
@@ -678,6 +703,18 @@ class OdinTelegramBot:
         if not buttons:
             await self.send_message(chat_id, "Nem találtam kérhető filmet vagy sorozatot.")
             return
+
+        # Always add a 1-tap AI suggestion button if AI wasn't already the primary source
+        if not corrected_from and self.settings.llm_enabled:
+            sug_tok = self._new_wizard_token(
+                {
+                    "uid": uid,
+                    "requester_name": display_name,
+                    "raw_query": query,
+                    "quality_hint": quality_hint,
+                }
+            )
+            buttons.append([{"text": "🔍 Nem ezt kerested? (AI javaslatok)", "callback_data": f"wsug:{sug_tok}"}])
 
         if corrected_from:
             sugg_lbl = ", ".join(suggested_titles[:2])
@@ -895,6 +932,71 @@ class OdinTelegramBot:
                 await self._show_quality_picker(chat_id, msg_id, tok)
             return
 
+        # On-demand AI typo suggestions (`wsug:<tok>`)
+        if data.startswith("wsug:"):
+            tok = data.split(":", 1)[1]
+            s_state = self._wizard.pop(tok, None)
+            if not s_state:
+                await self.send_message(chat_id, "⏳ Ez a keresés lejárt, írd be újra a címet!")
+                return
+            raw_q = str(s_state.get("raw_query") or "")
+            await self.edit_message(chat_id, msg_id, f"🔎 Keresek jobb javaslatokat erre: <i>{html.escape(raw_q)}</i>...")
+            sug_titles = await self.brain.suggest_media_titles(raw_q)
+            seen_keys: set[tuple[str, int]] = set()
+            merged: list[dict[str, Any]] = []
+            for cand_title in sug_titles:
+                try:
+                    cand_res = await self.mcp.call_tool("seerr_search", {"query": cand_title, "limit": 3})
+                except Exception:  # noqa: BLE001
+                    continue
+                for item in cand_res if isinstance(cand_res, list) else []:
+                    mtype = str(item.get("media_type") or "")
+                    tid = int(item.get("tmdb_id") or 0)
+                    if mtype not in ("movie", "tv") or not tid:
+                        continue
+                    if (mtype, tid) not in seen_keys:
+                        seen_keys.add((mtype, tid))
+                        merged.append(item)
+            if not merged:
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"🔍 Nem találtam további javaslatot erre: <i>{html.escape(raw_q)}</i>\n"
+                    "Tipp: dobj be egy <b>IMDb linket</b> (<code>https://www.imdb.com/title/tt...</code>), az 100%-os!",
+                )
+                return
+            new_btns = []
+            for item in merged[:5]:
+                mtype = str(item.get("media_type") or "")
+                tmdb_id = int(item.get("tmdb_id") or 0)
+                title = str(item.get("title") or "Ismeretlen")
+                year = str(item.get("release_date") or "")[:4]
+                lib_status = str(item.get("library_status") or "not_in_library")
+                icon = "🎬" if mtype == "movie" else "📺"
+                suffix = " ✅ (fent)" if lib_status == "available" and mtype == "movie" else ""
+                item_tok = self._new_wizard_token(
+                    {
+                        "uid": uid,
+                        "requester_name": s_state["requester_name"],
+                        "media_type": mtype,
+                        "tmdb_id": tmdb_id,
+                        "title": title,
+                        "year": year,
+                        "library_status": lib_status,
+                        "quality_hint": s_state.get("quality_hint"),
+                        "selected_seasons": [],
+                        "all_seasons": [],
+                    }
+                )
+                new_btns.append([{"text": f"{icon} {title} ({year}){suffix}"[:60], "callback_data": f"wp:{item_tok}"}])
+            await self.edit_message(
+                chat_id,
+                msg_id,
+                f"🔎 <b>AI javaslatok erre:</b> <i>{html.escape(raw_q)}</i>\nVálaszd ki, melyikre gondoltál:",
+                reply_markup={"inline_keyboard": new_btns},
+            )
+            return
+
         # Step 3: Picked quality -> Submit to Seerr (`wgo:<tok>:<profile_id>`)
         if data.startswith("wgo:"):
             _, tok, raw_pid = data.split(":", 2)
@@ -906,6 +1008,47 @@ class OdinTelegramBot:
             profile_id: int | None = int(raw_pid) if raw_pid.isdigit() and int(raw_pid) > 0 else None
             profile_name = (state.get("profiles") or {}).get(profile_id, "Alapértelmezett")
             is_4k_requested = raw_pid == "4k" or "ultra" in profile_name.lower() or "4k" in profile_name.lower()
+
+            # Disk Space Guard BEFORE submitting to Seerr!
+            pool_free = await self._get_pool_free_gb()
+            if pool_free is not None:
+                if pool_free < self.settings.min_free_gb_for_request:
+                    who_name = user_record.get("display_name") or state["requester_name"]
+                    await self.edit_message(
+                        chat_id,
+                        msg_id,
+                        f"⚠️ <b>Nincs elég szabad tárhely a szerveren!</b>\n"
+                        f"Jelenleg csak <b>{pool_free} GB</b> szabad (minimum {int(self.settings.min_free_gb_for_request)} GB kell).\n"
+                        "Szóltam az adminnak, amint felszabadít helyet, újra kérheted!",
+                    )
+                    if user_record["role"] != "admin":
+                        await self.notify_admins(
+                            f"💾 <b>Tárhely figyelmeztetés!</b> {html.escape(who_name)} kérni próbálta: "
+                            f"<b>{html.escape(state['title'])}</b>, de csak <b>{pool_free} GB</b> szabad a poolon! "
+                            "(Futtass <code>/loki</code> auditot!)"
+                        )
+                    return
+                if is_4k_requested and pool_free < self.settings.min_free_gb_for_4k:
+                    # Offer 1-tap fallback to HD-1080p!
+                    hd_pid = next(
+                        (pid for pid, pname in (state.get("profiles") or {}).items() if "1080" in pname.lower()),
+                        None,
+                    )
+                    fallback_tok = self._new_wizard_token(state)
+                    fb_rows = []
+                    if hd_pid is not None:
+                        fb_rows.append(
+                            [{"text": "🎬 Inkább HD-1080p-ben kérem", "callback_data": f"wgo:{fallback_tok}:{hd_pid}"}]
+                        )
+                    await self.edit_message(
+                        chat_id,
+                        msg_id,
+                        f"⚠️ <b>4K-hoz kevés a szabad hely ({pool_free} GB szabad)!</b>\n"
+                        f"A 4K / Ultra-HD profilhoz legalább {int(self.settings.min_free_gb_for_4k)} GB szabad hely kell.\n"
+                        "Válaszd inkább a <b>HD-1080p</b> profilt!",
+                        reply_markup={"inline_keyboard": fb_rows} if fb_rows else None,
+                    )
+                    return
 
             # Match Seerr's configured Radarr/Sonarr server_id & root_folder cleanly
             servers = state.get("seerr_servers") or []
@@ -1111,11 +1254,24 @@ class OdinTelegramBot:
                     f"{html.escape(title)} ({year}) | <b>{html.escape(profile_name)}</b>{season_txt}"
                 )
         except Exception as exc:  # noqa: BLE001
-            err_msg = f"❌ Nem sikerült beküldeni a Seerr-be: {html.escape(str(exc))}"
+            friendly, alert_admin = _friendly_seerr_error(exc)
             if message_id:
-                await self.edit_message(chat_id, message_id, err_msg)
+                await self.edit_message(chat_id, message_id, friendly)
             else:
-                await self.send_message(chat_id, err_msg)
+                await self.send_message(chat_id, friendly)
+            if alert_admin:
+                await self.notify_admins(
+                    f"⚠️ <b>Seerr beküldési hiba ({html.escape(requester_name)} — {html.escape(title)}):</b>\n"
+                    f"<code>{html.escape(str(exc)[:300])}</code>"
+                )
+
+    async def _get_pool_free_gb(self) -> float | None:
+        try:
+            ov = await self.mcp.call_tool("media_server_overview", {})
+            val = _extract_disk_stats(ov).get("pool_free_gb")
+            return float(val) if val is not None else None
+        except Exception:  # noqa: BLE001
+            return None
 
     async def _send_admin_approval_prompt(
         self, req_id: int, state: dict[str, Any], user_record: dict[str, Any], profile_name: str
