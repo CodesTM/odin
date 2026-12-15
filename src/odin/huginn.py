@@ -7,6 +7,7 @@ briefings), optionally enriching crash logs & Immich release notes via OdinBrain
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from datetime import datetime
@@ -23,6 +24,7 @@ from odin.memory import MuninnMemory
 logger = logging.getLogger("odin.huginn")
 
 NotifierFn = Callable[[str], Awaitable[None]]
+UserNotifyFn = Callable[[int, str], Awaitable[Any]]
 
 
 def _extract_disk_stats(overview: dict[str, Any]) -> dict[str, float | None]:
@@ -58,12 +60,14 @@ class HuginnSentinel:
         memory: MuninnMemory,
         brain: OdinBrain,
         notify_admins: NotifierFn,
+        notify_user: UserNotifyFn | None = None,
     ) -> None:
         self.settings = settings
         self.mcp = mcp_hub
         self.memory = memory
         self.brain = brain
         self._notify_admins = notify_admins
+        self._notify_user = notify_user
         self._stop_event = asyncio.Event()
         self._last_alert_ts: dict[str, float] = {}
         self._http = httpx.AsyncClient(timeout=20.0)
@@ -98,6 +102,7 @@ class HuginnSentinel:
         # Initial short delay to let downstream servers settle
         await asyncio.sleep(5)
         last_poll = 0.0
+        last_dl_poll = 0.0
 
         while not self._stop_event.is_set():
             try:
@@ -105,6 +110,10 @@ class HuginnSentinel:
                 if now_mono - last_poll >= self.settings.huginn_interval_seconds:
                     last_poll = now_mono
                     await self.run_health_sweep()
+
+                if now_mono - last_dl_poll >= self.settings.download_check_interval_seconds:
+                    last_dl_poll = now_mono
+                    await self.check_completed_requests()
 
                 await self._check_daily_schedules()
             except Exception:  # noqa: BLE001
@@ -136,6 +145,112 @@ class HuginnSentinel:
                 self.memory.set_kv("last_brief_date", today)
                 brief = await self.build_evening_brief(record_disk=True)
                 await self._notify_admins(brief)
+
+    async def check_completed_requests(self) -> dict[str, Any]:
+        """Notify requesters on Telegram the moment their requested movie/TV show finishes downloading."""
+        active = self.memory.list_active_media_requests()
+        if not active:
+            return {"checked": 0, "notified": 0}
+
+        from odin.loki import _norm
+
+        async def _safe_call(tool: str, args: dict[str, Any]) -> Any:
+            try:
+                return await self.mcp.call_tool(tool, args)
+            except Exception:  # noqa: BLE001
+                return {}
+
+        need_movies = any(r["media_type"] == "movie" for r in active)
+        need_tv = any(r["media_type"] == "tv" for r in active)
+
+        radarr_res, sonarr_res, sonarr_q = await asyncio.gather(
+            _safe_call("radarr_library", {"limit": 500}) if need_movies else asyncio.sleep(0, result={}),
+            _safe_call("sonarr_library", {"limit": 200}) if need_tv else asyncio.sleep(0, result={}),
+            _safe_call("sonarr_queue", {"page": 1, "page_size": 50}) if need_tv else asyncio.sleep(0, result={}),
+        )
+
+        movies_by_tmdb: dict[int, dict[str, Any]] = {}
+        movies_by_norm: dict[str, dict[str, Any]] = {}
+        for m in (radarr_res.get("movies") if isinstance(radarr_res, dict) else []) or []:
+            if m.get("tmdb_id") is not None:
+                movies_by_tmdb[int(m["tmdb_id"])] = m
+            if m.get("title"):
+                movies_by_norm[_norm(str(m["title"]))] = m
+
+        series_by_norm: dict[str, dict[str, Any]] = {
+            _norm(str(s.get("title") or "")): s
+            for s in ((sonarr_res.get("series") if isinstance(sonarr_res, dict) else []) or [])
+            if s.get("title")
+        }
+        active_sonarr_ids: set[int] = {
+            int(q["series_id"])
+            for q in ((sonarr_q.get("records") if isinstance(sonarr_q, dict) else []) or [])
+            if q.get("series_id") is not None
+        }
+
+        notified = 0
+        scanned_sections: set[str] = set()
+
+        for req in active:
+            ready = False
+            size_gb = 0.0
+            extra_info = ""
+
+            if req["media_type"] == "movie":
+                m = movies_by_tmdb.get(int(req["tmdb_id"])) or movies_by_norm.get(_norm(req["title"]))
+                if m and m.get("has_file") and float(m.get("size_on_disk_gb") or 0.0) > 0:
+                    ready = True
+                    size_gb = float(m.get("size_on_disk_gb") or 0.0)
+            else:
+                s = series_by_norm.get(_norm(req["title"]))
+                if s:
+                    sid = int(s.get("id") or 0)
+                    eps = int(s.get("episodes_on_disk") or 0)
+                    sz = float(s.get("size_on_disk_gb") or 0.0)
+                    # Wait until at least 1 episode is imported AND nothing for this series is still downloading
+                    if eps > 0 and sz > 0 and sid not in active_sonarr_ids:
+                        ready = True
+                        size_gb = sz
+                        extra_info = f" ({eps} rész)"
+
+            if not ready:
+                continue
+
+            self.memory.mark_media_request_status(req["id"], "available")
+
+            # Refresh the corresponding Plex library section once per cycle
+            sec_id = "1" if req["media_type"] == "movie" else "2"
+            if sec_id not in scanned_sections:
+                scanned_sections.add(sec_id)
+                try:
+                    await self.mcp.call_tool("plex_scan_library", {"section_id": sec_id})
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if self._notify_user:
+                icon = "🎬" if req["media_type"] == "movie" else "📺"
+                prof = f" · {html.escape(req['profile_name'])}" if req.get("profile_name") else ""
+                msg = (
+                    f"🍿 <b>Elkészült a kérésed a RavenFlix-en!</b>\n\n"
+                    f"{icon} <b>{html.escape(req['title'])} ({html.escape(req['year'])})</b>{extra_info}\n"
+                    f"💾 Méret: <b>{size_gb:.2f} GB</b>{prof}\n"
+                    "Jó szórakozást! 🎥"
+                )
+                try:
+                    await self._notify_user(int(req["telegram_id"]), msg)
+                    notified += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to notify requester %s: %s", req["telegram_id"], exc)
+
+            self.memory.log_incident(
+                severity="info",
+                source="huginn",
+                title=f"Letöltés kész: {req['title']} ({req['requester_name']})",
+                details=f"{size_gb:.2f} GB{extra_info}",
+                action_taken="Requester értesítve Telegramon + Plex scan",
+            )
+
+        return {"checked": len(active), "notified": notified}
 
     async def run_health_sweep(self) -> dict[str, Any]:
         """Check all allowlisted containers; diagnose & auto-heal failures safely."""

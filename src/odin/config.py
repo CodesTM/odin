@@ -65,6 +65,11 @@ class OdinSettings(BaseSettings):
     disk_warn_pct: float = Field(default=95.0)
     min_free_gb_for_request: float = Field(default=50.0)
     min_free_gb_for_4k: float = Field(default=120.0)
+    download_check_interval_seconds: int = Field(default=120, ge=30, le=900)
+
+    # Optional read-only Heimdall Security Pulse integration (least privilege!)
+    heimdall_url: str = Field(default="")
+    heimdall_status_token: str = Field(default="")
     ssd_warn_pct: float = Field(default=85.0)
 
     @property

@@ -447,6 +447,27 @@ class MuninnMemory:
             out.append(d)
         return out
 
+    def list_active_media_requests(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_requests WHERE status = 'requested' ORDER BY id ASC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["seasons"] = json.loads(d.pop("seasons_json", "[]"))
+            except json.JSONDecodeError:
+                d["seasons"] = []
+            out.append(d)
+        return out
+
+    def mark_media_request_status(self, req_id: int, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE media_requests SET status = ? WHERE id = ?", (status, int(req_id))
+            )
+
     def request_stats_by_user(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(

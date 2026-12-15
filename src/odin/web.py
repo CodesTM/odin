@@ -9,6 +9,7 @@ import secrets
 import time
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
@@ -254,6 +255,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <section class="card wide">
     <h2>
+      <span>🛡️ Heimdall Biztonsági Állapot (Read-Only)</span>
+      <div class="row">
+        <span id="hdModeBadge" class="badge">Betöltés...</span>
+        <a id="hdLink" href="#" target="_blank" style="text-decoration:none">
+          <button class="sec">🛡️ Security Center megnyitása</button>
+        </a>
+      </div>
+    </h2>
+    <div class="grid-sm" id="hdGrid"></div>
+    <div class="list" id="hdAlertsList" style="max-height:150px"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>
       <span>🎬 Kérések (Ki mit kért)</span>
       <div class="row">
         <div class="badges" id="reqStatsBadges"></div>
@@ -327,8 +342,8 @@ async function api(path, opts = {}) {
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 async function loadAll() {
-  const [st, ov, mems, users, incs, loki, reqs] = await Promise.all([
-    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans'), api('/api/requests')
+  const [st, ov, mems, users, incs, loki, reqs, hd] = await Promise.all([
+    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans'), api('/api/requests'), api('/api/heimdall')
   ]);
 
   document.getElementById('headerBadges').innerHTML = `
@@ -375,6 +390,39 @@ async function loadAll() {
     `<div class="item"><div><b>#${esc(p.plan_id)} ${esc(p.query)}</b> (~${p.estimated_freed_gb} GB)<div class="sub">${(p.movies||[]).length} film · ${(p.series||[]).length} sorozat · ${(p.torrents||[]).length} torrent</div></div><div class="row"><button class="danger" onclick="lokiExec('${esc(p.plan_id)}')">🔥 Törölheted</button><button class="sec" onclick="lokiCancel('${esc(p.plan_id)}')">Mégse</button></div></div>`
   ).join('') || '<div class="item"><span class="sub">Loki láncra van verve — nincs függő törlési terv.</span></div>';
 
+  if (hd && hd.url) {
+    document.getElementById('hdLink').href = hd.url;
+  }
+  const hdBadge = document.getElementById('hdModeBadge');
+  if (!hd || !hd.configured) {
+    hdBadge.className = 'badge warn';
+    hdBadge.textContent = 'Nincs bekötve';
+    document.getElementById('hdGrid').innerHTML = '<div class="pill"><span class="sub">Állítsd be a HEIMDALL_URL és HEIMDALL_STATUS_TOKEN változókat.</span></div>';
+    document.getElementById('hdAlertsList').innerHTML = '';
+  } else if (!hd.reachable) {
+    hdBadge.className = 'badge err';
+    hdBadge.textContent = '🔴 Heimdall nem elérhető!';
+    document.getElementById('hdGrid').innerHTML = `<div class="pill"><b>Hiba</b><div class="sub">${esc(hd.error||'Timeout')}</div></div>`;
+    document.getElementById('hdAlertsList').innerHTML = '';
+  } else {
+    const dev = hd.dev_window || {};
+    if (hd.lockdown) { hdBadge.className = 'badge err'; hdBadge.textContent = '🔴 BIFRÖST LOCKDOWN'; }
+    else if (dev.active) { hdBadge.className = 'badge warn'; hdBadge.textContent = `⚡ DevWindow (${dev.remaining_minutes}p)`; }
+    else { hdBadge.className = 'badge ok'; hdBadge.textContent = '🟢 Védelem: Normál'; }
+
+    const authTxt = hd.auth_ok === true ? '✅ Mind védett (401)' : (hd.auth_ok === false ? '🚨 Rés észlelve!' : '⏳ Várakozik');
+    const portWarn = (hd.high_risk_ports || []).length ? `⚠️ Veszélyes: ${hd.high_risk_ports.join(',')}` : '✅ Tiszta';
+    document.getElementById('hdGrid').innerHTML = `
+      <div class="pill"><b>Auth 401 pajzs</b><div class="sub">${authTxt}</div></div>
+      <div class="pill"><b>Nyitott portok</b><div class="sub">${hd.open_ports_count ?? '?'} db · ${portWarn}</div></div>
+      <div class="pill"><b>Tiltott IP-k (DROP)</b><div class="sub">🚫 ${hd.banned_ips_count ?? 0} tiltva · 🌍 ${hd.trusted_ips_count ?? 0} megbízható</div></div>
+      <div class="pill"><b>AdGuard / CVE</b><div class="sub">🛡️ SafeBrowsing: ${hd.adguard_safebrowsing ?? 'n/a'} · CVE: ${hd.cve_new_count ?? 0}</div></div>
+    `;
+    document.getElementById('hdAlertsList').innerHTML = (hd.recent_alerts || []).slice(0, 4).map(a =>
+      `<div class="item"><div><b>[${esc(a.severity)}] ${esc(a.title)}</b><div class="sub">${esc((a.created_at||'').slice(0,16).replace('T',' '))} · ${esc((a.details||'').slice(0,120))}</div></div></div>`
+    ).join('') || '<div class="item"><span class="sub">✅ Nincs friss Heimdall riasztás.</span></div>';
+  }
+
   document.getElementById('reqStatsBadges').innerHTML = (reqs.stats || []).map(s =>
     `<span class="badge ok">${esc(s.requester_name)}: ${s.total} db · ${Number(s.total_gb || 0).toFixed(1)} GB</span>`
   ).join('');
@@ -405,8 +453,9 @@ function renderRequests() {
     const sTxt = (r.media_type === 'tv' && r.seasons && r.seasons.length)
       ? ` <span class="sub">[${Array.isArray(r.seasons) ? 'S' + r.seasons.join(', S') : r.seasons}]</span>` : '';
     const szVal = Number(r.size_gb || 0);
+    const readyTag = r.status === 'available' ? ' ✅' : (r.size_note ? ` (${esc(r.size_note)})` : '');
     const szCell = szVal > 0
-      ? `<span class="sz">${szVal.toFixed(2)} GB</span>` + (r.size_note ? ` <span class="sub">(${esc(r.size_note)})</span>` : '')
+      ? `<span class="sz">${szVal.toFixed(2)} GB</span><span class="sub">${readyTag}</span>`
       : `<span class="sz zero">⏳ ${esc(r.size_note || 'Folyamatban')}</span>`;
     const dt = (r.created_at || '').slice(0, 16).replace('T', ' ');
     return `<tr>
@@ -657,6 +706,24 @@ def create_web_app(
     @app.get("/api/incidents", dependencies=[Depends(require_auth)])
     async def api_incidents(limit: int = 30) -> dict[str, Any]:
         return {"incidents": memory.list_incidents(limit=limit)}
+
+    @app.get("/api/heimdall", dependencies=[Depends(require_auth)])
+    async def api_heimdall_status() -> dict[str, Any]:
+        base = settings.heimdall_url.strip().rstrip("/")
+        tok = settings.heimdall_status_token.strip()
+        if not base or not tok:
+            return {"configured": False, "url": base or ""}
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    f"{base}/api/status/summary",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return {"configured": True, "reachable": True, "url": base, **data}
+        except Exception as exc:  # noqa: BLE001
+            return {"configured": True, "reachable": False, "url": base, "error": str(exc)}
 
     @app.get("/api/requests", dependencies=[Depends(require_auth)])
     async def api_requests(limit: int = 80) -> dict[str, Any]:

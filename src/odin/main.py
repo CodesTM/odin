@@ -41,6 +41,7 @@ def build_odin_app(settings: OdinSettings) -> FastAPI:
         memory,
         brain,
         notify_admins=telegram_bot.notify_admins,
+        notify_user=telegram_bot.send_message,
     )
     telegram_bot.attach_huginn(huginn)
 
