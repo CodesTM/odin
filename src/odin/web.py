@@ -1,11 +1,15 @@
-"""Odin 1.0 Command Center — FastAPI backend + clean dark Nordic Web UI."""
+"""Odin 1.1 Command Center — Password-protected FastAPI backend + Nordic Dark Web UI."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
+import time
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 from odin import __version__
@@ -15,6 +19,9 @@ from odin.llm import OdinBrain
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 from odin.telegram_bot import OdinTelegramBot
+
+SESSION_COOKIE_NAME = "odin_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
 
 
 class ChatRequest(BaseModel):
@@ -34,12 +41,104 @@ class UserUpsertRequest(BaseModel):
     auto_approve: bool = True
 
 
+class LoginRequest(BaseModel):
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+def _hash_password(password: str, salt_hex: str | None = None) -> str:
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2_sha256$200000${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, raw_iter, salt_hex, expected_hex = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(raw_iter)
+        )
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sign_session(secret_key: str, issued_at: int) -> str:
+    payload = f"admin:{issued_at}"
+    sig = hmac.new(secret_key.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}:{sig}"
+
+
+def _verify_session(secret_key: str, token: str) -> bool:
+    try:
+        user, raw_ts, sig = token.split(":", 2)
+        if user != "admin":
+            return False
+        ts = int(raw_ts)
+        if time.time() - ts > SESSION_TTL_SECONDS:
+            return False
+        expected = _sign_session(secret_key, ts)
+        return hmac.compare_digest(token, expected)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ODIN — Bejelentkezés</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+           background: #0b0f17; color: #e6edf7; font-family: system-ui, sans-serif; }
+    .box { background: #131a26; border: 1px solid #253249; border-radius: 16px;
+           padding: 28px; width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 14px; }
+    h1 { margin: 0; font-size: 1.25rem; text-align: center; }
+    p { margin: 0; color: #8b9bb4; font-size: 0.85rem; text-align: center; }
+    input { background: #0c121d; color: #e6edf7; border: 1px solid #253249;
+            border-radius: 8px; padding: 10px 12px; font-size: 0.95rem; }
+    button { background: #38bdf8; color: #06101c; border: none; border-radius: 8px;
+             padding: 10px; font-weight: 700; cursor: pointer; font-size: 0.92rem; }
+    .err { color: #f87171; font-size: 0.84rem; text-align: center; min-height: 1.2em; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>🦉 ODIN Command Center</h1>
+    <p>Add meg a jelszót a belépéshez</p>
+    <input id="pw" type="password" placeholder="Jelszó" autofocus onkeydown="if(event.key==='Enter')doLogin()" />
+    <button onclick="doLogin()">Belépés</button>
+    <div class="err" id="err"></div>
+  </div>
+<script>
+async function doLogin() {
+  const pw = document.getElementById('pw').value;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ password: pw })
+  });
+  if (r.ok) { location.href = '/'; }
+  else { document.getElementById('err').textContent = 'Hibás jelszó!'; }
+}
+</script>
+</body>
+</html>
+"""
+
+
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="hu">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ODIN 1.0 — RavenFlix Command Center</title>
+  <title>ODIN — Command Center</title>
   <style>
     :root {
       --bg: #0b0f17; --card: #131a26; --card2: #192233; --border: #253249;
@@ -52,7 +151,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
              gap: 12px; padding: 16px 24px; background: var(--card); border-bottom: 1px solid var(--border); }
     header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.04em; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .badge { padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
              background: var(--card2); border: 1px solid var(--border); }
     .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
@@ -90,15 +189,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .msg-a { color: var(--text); margin-bottom: 14px; }
     pre.brief { background: #0c121d; border: 1px solid var(--border); border-radius: 10px;
                 padding: 12px; font-size: 0.82rem; white-space: pre-wrap; margin: 0; }
+    dialog { background: var(--card); color: var(--text); border: 1px solid var(--border);
+             border-radius: 14px; padding: 20px; max-width: 360px; width: 90%; }
+    dialog::backdrop { background: rgba(0,0,0,.65); }
   </style>
 </head>
 <body>
 <header>
-  <h1>🦉 ODIN 1.0 — RavenFlix Command Center</h1>
-  <div class="badges" id="headerBadges">
-    <span class="badge">Betöltés...</span>
+  <h1>🦉 ODIN — Command Center</h1>
+  <div class="badges">
+    <div class="badges" id="headerBadges"><span class="badge">Betöltés...</span></div>
+    <button class="sec" onclick="document.getElementById('pwModal').showModal()">🔑 Jelszó</button>
+    <button class="sec" onclick="logout()">Kilépés</button>
   </div>
 </header>
+
+<dialog id="pwModal">
+  <h2 style="margin-bottom:12px">🔑 Jelszó módosítása</h2>
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <input id="curPw" type="password" placeholder="Jelenlegi jelszó" />
+    <input id="newPw" type="password" placeholder="Új jelszó (min. 8 karakter)" />
+    <div id="pwMsg" style="font-size:.82rem;color:var(--warn)"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="sec" onclick="document.getElementById('pwModal').close()">Mégse</button>
+      <button onclick="changePw()">Mentés</button>
+    </div>
+  </div>
+</dialog>
 
 <main>
   <section class="card wide">
@@ -129,7 +246,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2>💬 Odin Chat (teljes MCP + Muninn)</h2>
     <div id="chatLog"></div>
     <div class="row">
-      <input id="chatInput" placeholder="Kérdezz bármit Odintól (pl. 'Mi foglalja a legtöbb helyet a filmeknél?')..." onkeydown="if(event.key==='Enter')sendChat()" />
+      <input id="chatInput" placeholder="Kérdezz bármit Odintól..." onkeydown="if(event.key==='Enter')sendChat()" />
       <button onclick="sendChat()">Küldés</button>
     </div>
   </section>
@@ -163,6 +280,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: {'Content-Type':'application/json'}, ...opts });
+  if (r.status === 401) { location.href = '/login'; throw new Error('Unauthorized'); }
   return await r.json();
 }
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
@@ -174,12 +292,11 @@ async function loadAll() {
 
   document.getElementById('headerBadges').innerHTML = `
     <span class="badge ok">MCP Tools: ${st.mcp_tools}</span>
-    <span class="badge ${st.llm_enabled?'ok':'warn'}">LLM: ${st.llm_enabled ? st.llm_model : 'OFF (csak reflexek)'}</span>
-    <span class="badge ${st.telegram_enabled?'ok':'warn'}">Telegram: ${st.telegram_enabled ? 'ON' : 'Nincs token'}</span>
-    <span class="badge">Brief: ${esc(st.brief_time)}</span>
+    <span class="badge ${st.llm_enabled?'ok':'warn'}">LLM: ${st.llm_enabled ? st.llm_model : 'OFF'}</span>
+    <span class="badge ${st.telegram_enabled?'ok':'warn'}">Telegram: ${st.telegram_enabled ? 'ON' : 'OFF'}</span>
+    <span class="badge ${st.web_auth_enabled?'ok':'warn'}">🔒 Auth: ${st.web_auth_enabled ? 'ON' : 'OFF'}</span>
   `;
 
-  // Disks
   const d = ov.disks || {};
   let dHtml = '';
   if (d.pool_total_gb) {
@@ -192,7 +309,6 @@ async function loadAll() {
   }
   document.getElementById('diskGrid').innerHTML = dHtml || '<div class="pill">Nincs tárhely adat</div>';
 
-  // Services
   const svcs = (ov.media && ov.media.services) || {};
   document.getElementById('servicesGrid').innerHTML = Object.entries(svcs).map(([k, v]) => {
     const ok = v.reachable;
@@ -200,24 +316,20 @@ async function loadAll() {
     return `<div class="pill"><span class="dot ${ok?'ok':'err'}"></span><b>${esc(k)}</b><div class="sub">${esc(String(ver).slice(0,32))}</div></div>`;
   }).join('') || '<div class="pill">Nincs bekötött szolgáltatás</div>';
 
-  // Containers
   const conts = (ov.containers && ov.containers.containers) || [];
   document.getElementById('containersGrid').innerHTML = conts.map(c => {
     const ok = c.state === 'running' && !String(c.status||'').includes('unhealthy');
     return `<div class="pill"><span class="dot ${ok?'ok':'err'}"></span><b>${esc(c.name)}</b><div class="sub">${esc(c.status)}</div></div>`;
   }).join('') || '<div class="pill">Nincs megfigyelt konténer</div>';
 
-  // Memories
   document.getElementById('memList').innerHTML = (mems.memories || []).map(m =>
     `<div class="item"><span><b>#${m.id}</b> ${esc(m.content)}</span><button class="danger" onclick="delMemory(${m.id})">✕</button></div>`
   ).join('') || '<div class="item"><span class="sub">Még nincs mentett szabály.</span></div>';
 
-  // Users
   document.getElementById('userList').innerHTML = (users.users || []).map(u =>
     `<div class="item"><span><b>${esc(u.display_name||'-')}</b> (<code>${u.telegram_id}</code>) · ${esc(u.role)}</span><button class="danger" onclick="delUser(${u.telegram_id})">✕</button></div>`
-  ).join('') || '<div class="item"><span class="sub">Még nincs Telegram user beállítva.</span></div>';
+  ).join('') || '<div class="item"><span class="sub">Még nincs Telegram user.</span></div>';
 
-  // Incidents
   document.getElementById('incList').innerHTML = (incs.incidents || []).map(i =>
     `<div class="item"><div><b>[${esc(i.severity)}] ${esc(i.title)}</b><div class="sub">${esc(i.created_at)} · ${esc(i.action_taken||i.details)}</div></div></div>`
   ).join('') || '<div class="item"><span class="sub">Még nincs rögzített incidens — minden tiszta!</span></div>';
@@ -272,6 +384,22 @@ async function addUser() {
   loadAll();
 }
 async function delUser(id) { await api('/api/users/' + id, { method: 'DELETE' }); loadAll(); }
+async function changePw() {
+  const cur = document.getElementById('curPw').value;
+  const nw = document.getElementById('newPw').value;
+  const r = await fetch('/api/auth/change-password', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ current_password: cur, new_password: nw })
+  });
+  const d = await r.json();
+  if (r.ok) {
+    document.getElementById('pwMsg').textContent = '✅ Jelszó elmentve! Átirányítás...';
+    setTimeout(() => location.href = '/login', 900);
+  } else {
+    document.getElementById('pwMsg').textContent = '❌ ' + (d.detail || 'Hiba');
+  }
+}
+async function logout() { await fetch('/api/auth/logout', { method: 'POST' }); location.href = '/login'; }
 
 loadAll();
 </script>
@@ -289,12 +417,75 @@ def create_web_app(
     huginn: HuginnSentinel,
     telegram_bot: OdinTelegramBot,
 ) -> FastAPI:
-    """Create the FastAPI app serving Odin Command Center UI and JSON API."""
-    app = FastAPI(title="Odin 1.0 Command Center", version=__version__)
+    """Create the password-protected FastAPI app serving Odin Command Center."""
+    app = FastAPI(title="Odin Command Center", version=__version__)
+
+    # Initialize persistent session secret & initial password hash in Muninn SQLite
+    if not memory.get_kv("web_session_secret"):
+        memory.set_kv(
+            "web_session_secret",
+            settings.odin_session_secret.strip() or secrets.token_hex(32),
+        )
+    if not memory.get_kv("web_password_hash") and settings.odin_web_password.strip():
+        memory.set_kv("web_password_hash", _hash_password(settings.odin_web_password.strip()))
+
+    def _auth_enabled() -> bool:
+        return bool(memory.get_kv("web_password_hash"))
+
+    def _is_authenticated(request: Request) -> bool:
+        if not _auth_enabled():
+            return True
+        cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        secret_key = str(memory.get_kv("web_session_secret") or "")
+        return bool(cookie and secret_key and _verify_session(secret_key, cookie))
+
+    def require_auth(request: Request) -> None:
+        if not _is_authenticated(request):
+            raise HTTPException(status_code=401, detail="Authentication required.")
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page() -> str:
+        return LOGIN_HTML
+
+    @app.post("/api/auth/login")
+    async def api_login(req: LoginRequest, response: Response) -> dict[str, bool]:
+        stored = str(memory.get_kv("web_password_hash") or "")
+        if not stored or not _verify_password(req.password, stored):
+            raise HTTPException(status_code=401, detail="Invalid password.")
+        secret_key = str(memory.get_kv("web_session_secret"))
+        token = _sign_session(secret_key, int(time.time()))
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            max_age=SESSION_TTL_SECONDS,
+        )
+        return {"ok": True}
+
+    @app.post("/api/auth/logout")
+    async def api_logout(response: Response) -> dict[str, bool]:
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True}
+
+    @app.post("/api/auth/change-password", dependencies=[Depends(require_auth)])
+    async def api_change_password(req: ChangePasswordRequest, response: Response) -> dict[str, bool]:
+        if len(req.new_password) < 8:
+            raise HTTPException(status_code=400, detail="Az új jelszó legalább 8 karakter legyen.")
+        stored = str(memory.get_kv("web_password_hash") or "")
+        if stored and not _verify_password(req.current_password, stored):
+            raise HTTPException(status_code=403, detail="A jelenlegi jelszó hibás.")
+        memory.set_kv("web_password_hash", _hash_password(req.new_password))
+        # Rotate session secret to invalidate all older sessions
+        memory.set_kv("web_session_secret", secrets.token_hex(32))
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True}
 
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> str:
-        return DASHBOARD_HTML
+    async def index(request: Request) -> Response:
+        if not _is_authenticated(request):
+            return RedirectResponse(url="/login", status_code=302)
+        return HTMLResponse(DASHBOARD_HTML)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -310,9 +501,10 @@ def create_web_app(
             "telegram_enabled": settings.telegram_enabled,
             "huginn_enabled": settings.huginn_enabled,
             "brief_time": settings.brief_time,
+            "web_auth_enabled": _auth_enabled(),
         }
 
-    @app.get("/api/overview")
+    @app.get("/api/overview", dependencies=[Depends(require_auth)])
     async def api_overview() -> dict[str, Any]:
         from odin.huginn import _extract_disk_stats
 
@@ -333,30 +525,30 @@ def create_web_app(
             "mcp": mcp_hub.summary(),
         }
 
-    @app.post("/api/chat")
+    @app.post("/api/chat", dependencies=[Depends(require_auth)])
     async def api_chat(req: ChatRequest) -> dict[str, str]:
         reply = await brain.chat(req.session_id, req.message)
         return {"reply": reply}
 
-    @app.get("/api/memories")
+    @app.get("/api/memories", dependencies=[Depends(require_auth)])
     async def api_list_memories() -> dict[str, Any]:
         return {"memories": memory.list_memories()}
 
-    @app.post("/api/memories")
+    @app.post("/api/memories", dependencies=[Depends(require_auth)])
     async def api_add_memory(req: MemoryCreateRequest) -> dict[str, Any]:
         if not req.content.strip():
             raise HTTPException(status_code=400, detail="Content is required.")
         return memory.add_memory(req.content, req.category)
 
-    @app.delete("/api/memories/{memory_id}")
+    @app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_auth)])
     async def api_del_memory(memory_id: int) -> dict[str, bool]:
         return {"deleted": memory.delete_memory(memory_id)}
 
-    @app.get("/api/users")
+    @app.get("/api/users", dependencies=[Depends(require_auth)])
     async def api_list_users() -> dict[str, Any]:
         return {"users": memory.list_users()}
 
-    @app.post("/api/users")
+    @app.post("/api/users", dependencies=[Depends(require_auth)])
     async def api_upsert_user(req: UserUpsertRequest) -> dict[str, Any]:
         try:
             return memory.upsert_user(
@@ -365,30 +557,30 @@ def create_web_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.delete("/api/users/{telegram_id}")
+    @app.delete("/api/users/{telegram_id}", dependencies=[Depends(require_auth)])
     async def api_del_user(telegram_id: int) -> dict[str, bool]:
         return {"deleted": memory.remove_user(telegram_id)}
 
-    @app.get("/api/incidents")
+    @app.get("/api/incidents", dependencies=[Depends(require_auth)])
     async def api_incidents(limit: int = 30) -> dict[str, Any]:
         return {"incidents": memory.list_incidents(limit=limit)}
 
-    @app.post("/api/actions/brief")
+    @app.post("/api/actions/brief", dependencies=[Depends(require_auth)])
     async def api_run_brief(send_telegram: bool = False) -> dict[str, Any]:
         brief = await huginn.build_evening_brief(record_disk=False)
         if send_telegram:
             await telegram_bot.notify_admins(brief)
         return {"brief": brief}
 
-    @app.post("/api/actions/huginn")
+    @app.post("/api/actions/huginn", dependencies=[Depends(require_auth)])
     async def api_run_huginn() -> dict[str, Any]:
         return await huginn.run_health_sweep()
 
-    @app.post("/api/actions/immich")
+    @app.post("/api/actions/immich", dependencies=[Depends(require_auth)])
     async def api_run_immich() -> dict[str, Any]:
         return await huginn.run_immich_release_check()
 
-    @app.post("/api/actions/refresh-mcp")
+    @app.post("/api/actions/refresh-mcp", dependencies=[Depends(require_auth)])
     async def api_refresh_mcp() -> dict[str, Any]:
         return await mcp_hub.refresh_tools()
 

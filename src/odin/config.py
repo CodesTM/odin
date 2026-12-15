@@ -33,6 +33,8 @@ class OdinSettings(BaseSettings):
     odin_host: str = Field(default="0.0.0.0")
     odin_port: int = Field(default=8200, ge=1, le=65535)
     odin_data_dir: Path = Field(default=Path("/app/data"))
+    odin_web_password: str = Field(default="")
+    odin_session_secret: str = Field(default="")
 
     # Core MCP servers
     media_mcp_url: str = Field(default="")
