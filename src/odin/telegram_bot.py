@@ -148,9 +148,7 @@ class OdinTelegramBot:
         if user_record is None:
             await self.send_message(
                 chat_id,
-                "🔒 <b>Nincs hozzáférésed Odinhoz.</b>\n"
-                f"Ha film/sorozat kérési jogot szeretnél, küldd el ezt az ID-t az adminnak:\n"
-                f"<code>{uid}</code>",
+                f"Access Denied. Your Id is: <code>{uid}</code>",
             )
             return
 

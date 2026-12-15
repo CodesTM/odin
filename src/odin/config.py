@@ -43,7 +43,7 @@ class OdinSettings(BaseSettings):
 
     # Pluggable LLM provider
     llm_provider: str = Field(default="gemini")  # "gemini" | "openai"
-    llm_model: str = Field(default="gemini-2.5-flash")
+    llm_model: str = Field(default="gemini-3.5-flash-lite")
     llm_api_key: str = Field(default="")
     llm_base_url: str = Field(default="")
 
