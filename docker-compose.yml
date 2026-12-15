@@ -1,0 +1,12 @@
+services:
+  odin:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8200:8200"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 512m
+    cpus: 1.0
