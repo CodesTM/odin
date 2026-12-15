@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -184,6 +185,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
     .item { background: var(--card2); border: 1px solid var(--border); border-radius: 10px;
             padding: 8px 10px; font-size: 0.83rem; display: flex; justify-content: space-between; gap: 8px; }
+    .tbl-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; }
+    table.req-tbl { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    table.req-tbl th, table.req-tbl td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    table.req-tbl th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: .04em;
+                       position: sticky; top: 0; background: var(--card); }
+    table.req-tbl tr:hover td { background: rgba(56,189,248,.05); }
+    .sz { font-weight: 700; color: var(--accent); white-space: nowrap; }
+    .sz.zero { color: var(--muted); font-weight: 400; }
     #chatLog { background: #0c121d; border: 1px solid var(--border); border-radius: 10px;
                padding: 12px; height: 260px; overflow-y: auto; font-size: 0.86rem; white-space: pre-wrap; }
     .msg-u { color: var(--accent); margin-bottom: 8px; }
@@ -244,6 +253,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card wide">
+    <h2>
+      <span>🎬 Kérések (Ki mit kért)</span>
+      <div class="row">
+        <div class="badges" id="reqStatsBadges"></div>
+        <select id="reqFilter" onchange="renderRequests()" style="min-width:130px">
+          <option value="">Mindenki</option>
+        </select>
+      </div>
+    </h2>
+    <div class="tbl-wrap">
+      <table class="req-tbl">
+        <thead>
+          <tr>
+            <th>Név</th>
+            <th>Cím</th>
+            <th>Minőség</th>
+            <th>Méret</th>
+            <th>Dátum</th>
+          </tr>
+        </thead>
+        <tbody id="reqTableBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card wide">
     <h2>💬 Odin Chat (teljes MCP + Muninn)</h2>
     <div id="chatLog"></div>
     <div class="row">
@@ -275,14 +310,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card wide">
     <h2>😈 Loki — Jóváhagyásra váró törlési tervek</h2>
     <div class="list" id="lokiList"></div>
-  </section>
-
-  <section class="card wide">
-    <h2>
-      <span>🎬 Kérések naplója (Ki mit kért)</span>
-      <div class="badges" id="reqStatsBadges"></div>
-    </h2>
-    <div class="list" id="reqList"></div>
   </section>
 
   <section class="card wide">
@@ -349,19 +376,47 @@ async function loadAll() {
   ).join('') || '<div class="item"><span class="sub">Loki láncra van verve — nincs függő törlési terv.</span></div>';
 
   document.getElementById('reqStatsBadges').innerHTML = (reqs.stats || []).map(s =>
-    `<span class="badge ok">${esc(s.requester_name)}: ${s.total} db</span>`
+    `<span class="badge ok">${esc(s.requester_name)}: ${s.total} db · ${Number(s.total_gb || 0).toFixed(1)} GB</span>`
   ).join('');
 
-  document.getElementById('reqList').innerHTML = (reqs.requests || []).map(r => {
-    const icon = r.media_type === 'movie' ? '🎬' : '📺';
-    const sTxt = (r.media_type === 'tv' && r.seasons && r.seasons.length)
-      ? ` · Évadok: ${Array.isArray(r.seasons) ? r.seasons.join(', ') : r.seasons}` : '';
-    return `<div class="item"><div><b>${icon} ${esc(r.title)} (${esc(r.year)})</b> — <span style="color:var(--accent)">${esc(r.requester_name)}</span><div class="sub">${esc(r.profile_name || 'Alap')}${esc(sTxt)} · ${esc((r.created_at||'').slice(0,16).replace('T',' '))}</div></div><span class="badge">${esc(r.status)}</span></div>`;
-  }).join('') || '<div class="item"><span class="sub">Még nincs rögzített Seerr kérés.</span></div>';
+  window._allRequests = reqs.requests || [];
+  const sel = document.getElementById('reqFilter');
+  const prevVal = sel.value;
+  const names = [...new Set(window._allRequests.map(r => r.requester_name).filter(Boolean))];
+  sel.innerHTML = '<option value="">Mindenki</option>' + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  if (names.includes(prevVal)) sel.value = prevVal;
+  renderRequests();
 
   document.getElementById('incList').innerHTML = (incs.incidents || []).map(i =>
     `<div class="item"><div><b>[${esc(i.severity)}] ${esc(i.title)}</b><div class="sub">${esc(i.created_at)} · ${esc(i.action_taken||i.details)}</div></div></div>`
   ).join('') || '<div class="item"><span class="sub">Még nincs rögzített incidens — minden tiszta!</span></div>';
+}
+
+function renderRequests() {
+  const filter = (document.getElementById('reqFilter') || {}).value || '';
+  const rows = (window._allRequests || []).filter(r => !filter || r.requester_name === filter);
+  const tbody = document.getElementById('reqTableBody');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="sub">Még nincs rögzített kérés.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(r => {
+    const icon = r.media_type === 'movie' ? '🎬' : '📺';
+    const sTxt = (r.media_type === 'tv' && r.seasons && r.seasons.length)
+      ? ` <span class="sub">[${Array.isArray(r.seasons) ? 'S' + r.seasons.join(', S') : r.seasons}]</span>` : '';
+    const szVal = Number(r.size_gb || 0);
+    const szCell = szVal > 0
+      ? `<span class="sz">${szVal.toFixed(2)} GB</span>` + (r.size_note ? ` <span class="sub">(${esc(r.size_note)})</span>` : '')
+      : `<span class="sz zero">⏳ ${esc(r.size_note || 'Folyamatban')}</span>`;
+    const dt = (r.created_at || '').slice(0, 16).replace('T', ' ');
+    return `<tr>
+      <td><b>${esc(r.requester_name)}</b></td>
+      <td>${icon} <b>${esc(r.title)}</b> (${esc(r.year)})${sTxt}</td>
+      <td><span class="badge">${esc(r.profile_name || 'Alap')}</span></td>
+      <td>${szCell}</td>
+      <td class="sub">${esc(dt)}</td>
+    </tr>`;
+  }).join('');
 }
 
 async function runBrief() {
@@ -604,10 +659,78 @@ def create_web_app(
         return {"incidents": memory.list_incidents(limit=limit)}
 
     @app.get("/api/requests", dependencies=[Depends(require_auth)])
-    async def api_requests(limit: int = 50) -> dict[str, Any]:
+    async def api_requests(limit: int = 80) -> dict[str, Any]:
+        from odin.loki import _norm, _tokens_match
+
+        reqs = memory.list_media_requests(limit=limit)
+
+        # Enrich with live on-disk sizes from Radarr, Sonarr, and qBittorrent (in parallel)
+        async def _safe_call(tool: str, args: dict[str, Any]) -> Any:
+            try:
+                return await mcp_hub.call_tool(tool, args)
+            except Exception:  # noqa: BLE001
+                return {}
+
+        radarr_res, sonarr_res, qbit_res = await asyncio.gather(
+            _safe_call("radarr_library", {"limit": 500}),
+            _safe_call("sonarr_library", {"limit": 200}),
+            _safe_call("qbit_torrents", {"state_filter": "all", "limit": 500}),
+        )
+
+        movies_by_tmdb: dict[int, dict[str, Any]] = {}
+        movies_by_norm: dict[str, dict[str, Any]] = {}
+        for m in (radarr_res.get("movies") if isinstance(radarr_res, dict) else []) or []:
+            if m.get("tmdb_id") is not None:
+                movies_by_tmdb[int(m["tmdb_id"])] = m
+            if m.get("title"):
+                movies_by_norm[_norm(str(m["title"]))] = m
+
+        series_list = (sonarr_res.get("series") if isinstance(sonarr_res, dict) else []) or []
+        series_by_norm: dict[str, dict[str, Any]] = {
+            _norm(str(s.get("title") or "")): s for s in series_list if s.get("title")
+        }
+        torrents = (qbit_res.get("torrents") if isinstance(qbit_res, dict) else []) or []
+
+        user_totals: dict[str, dict[str, Any]] = {}
+        for r in reqs:
+            size_gb = 0.0
+            size_note = ""
+            if r["media_type"] == "movie":
+                m = movies_by_tmdb.get(int(r["tmdb_id"])) or movies_by_norm.get(_norm(r["title"]))
+                if m:
+                    size_gb = float(m.get("size_on_disk_gb") or 0.0)
+                    size_note = "kész" if m.get("has_file") else "keresés/letöltés"
+            else:
+                s = series_by_norm.get(_norm(r["title"]))
+                if s:
+                    size_gb = float(s.get("size_on_disk_gb") or 0.0)
+                    eps = int(s.get("episodes_on_disk") or 0)
+                    size_note = f"{eps} rész" if eps > 0 else "keresés/letöltés"
+
+            # Fallback to qBittorrent size if still downloading or outside Arr
+            if size_gb <= 0.0 and r.get("title"):
+                q_matches = [
+                    float(t.get("size_gb") or 0.0)
+                    for t in torrents
+                    if t.get("state") != "missingFiles" and _tokens_match(r["title"], str(t.get("name") or ""))
+                ]
+                if q_matches:
+                    size_gb = round(sum(q_matches), 2)
+                    size_note = "qBit"
+
+            r["size_gb"] = round(size_gb, 2)
+            r["size_note"] = size_note
+
+            uname = str(r.get("requester_name") or "Ismeretlen")
+            if uname not in user_totals:
+                user_totals[uname] = {"requester_name": uname, "total": 0, "total_gb": 0.0}
+            user_totals[uname]["total"] += 1
+            user_totals[uname]["total_gb"] = round(user_totals[uname]["total_gb"] + r["size_gb"], 2)
+
+        stats = sorted(user_totals.values(), key=lambda x: x["total"], reverse=True)
         return {
-            "stats": memory.request_stats_by_user(),
-            "requests": memory.list_media_requests(limit=limit),
+            "stats": stats,
+            "requests": reqs,
         }
 
     @app.post("/api/actions/brief", dependencies=[Depends(require_auth)])

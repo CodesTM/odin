@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "odin-homelab"
-version = "1.4.1"
+version = "1.4.2"
 description = "Odin 1.0 — Master Homelab Orchestrator Agent with Huginn sentinel, Muninn memory, RBAC Telegram bot, extensible MCP hub, and Web Command Center."
 readme = "README.md"
 requires-python = ">=3.11"
