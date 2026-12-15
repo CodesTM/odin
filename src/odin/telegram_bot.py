@@ -21,6 +21,7 @@ import httpx
 from odin.config import OdinSettings
 from odin.huginn import HuginnSentinel
 from odin.llm import OdinBrain
+from odin.loki import LokiCleaner
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 
@@ -39,12 +40,14 @@ class OdinTelegramBot:
         memory: MuninnMemory,
         brain: OdinBrain,
         huginn: HuginnSentinel | None = None,
+        loki: LokiCleaner | None = None,
     ) -> None:
         self.settings = settings
         self.mcp = mcp_hub
         self.memory = memory
         self.brain = brain
         self.huginn = huginn
+        self.loki = loki
         self._stop_event = asyncio.Event()
         self._client = httpx.AsyncClient(timeout=45.0)
         self._offset = 0
@@ -118,12 +121,16 @@ class OdinTelegramBot:
             payload["reply_markup"] = reply_markup
         await self._api("editMessageText", payload)
 
-    async def notify_admins(self, html_text: str) -> None:
+    async def notify_admins(
+        self, html_text: str, reply_markup: dict[str, Any] | None = None
+    ) -> None:
         if not self.settings.telegram_enabled:
             return
         for admin_id in self.memory.get_admin_ids():
             try:
-                await self.send_message(admin_id, html_text, parse_mode="HTML")
+                await self.send_message(
+                    admin_id, html_text, parse_mode="HTML", reply_markup=reply_markup
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to notify admin %s: %s", admin_id, exc)
 
@@ -210,9 +217,9 @@ class OdinTelegramBot:
         if cmd_lower in ("/start", "/help"):
             await self.send_message(
                 chat_id,
-                "🦉 <b>ODIN 1.2 — Admin Parancsok</b>\n\n"
+                "🦉 <b>ODIN 1.3 — Admin Parancsok</b>\n\n"
                 "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (évad + minőség választóval!)\n"
-                "• <i>(Vagy csak másolj be simán egy IMDb linket!)</i>\n"
+                "• <code>/loki</code> — Tárhely audit | <code>/loki &lt;cím&gt;</code> — Törlési terv | <code>/loki missing</code>\n"
                 "• <code>/brief</code> vagy <code>/status</code> — Azonnali élő briefing\n"
                 "• <code>/huginn</code> — Azonnali konténer health-check\n"
                 "• <code>/immich</code> — Immich GitHub release-note ellenőrzés\n"
@@ -254,6 +261,46 @@ class OdinTelegramBot:
                     f"legújabb GitHub: <code>{res.get('latest', '?')}</code>"
                     + (f" ({res.get('error')})" if res.get("error") else ""),
                 )
+            return
+
+        if cmd_lower == "/loki":
+            if not self.loki:
+                return
+            arg = text[len("/loki") :].strip()
+            if not arg or arg.lower() == "audit":
+                audit = await self.loki.storage_audit()
+                d = audit.get("disks") or {}
+                lines = ["😈 <b>LOKI — Tárhely Audit</b>"]
+                if d.get("pool_total_gb"):
+                    pct = (1.0 - d["pool_free_gb"] / d["pool_total_gb"]) * 100
+                    lines.append(
+                        f"💾 Pool: <b>{d['pool_free_gb']} GB</b> szabad / {d['pool_total_gb']} GB ({pct:.1f}%)"
+                    )
+                if audit.get("top_sonarr_series"):
+                    lines.append("\n📺 <b>Legnagyobb Sonarr sorozatok:</b>")
+                    for s in audit["top_sonarr_series"][:5]:
+                        if s.get("size_on_disk_gb", 0) > 0:
+                            lines.append(f"• {html.escape(s['title'])} — <b>{s['size_on_disk_gb']} GB</b>")
+                if audit.get("top_movies"):
+                    lines.append("\n🎬 <b>Legnagyobb filmek (Tautulli):</b>")
+                    for m in audit["top_movies"][:5]:
+                        lines.append(
+                            f"• {html.escape(m['title'])} — <b>{m['file_size_gb']} GB</b> ({m['play_count']} play)"
+                        )
+                lines.append(
+                    f"\n🧲 Broken <code>missingFiles</code> torrentek: <b>{audit.get('missing_files_torrents_count', 0)} db</b>"
+                )
+                lines.append("\nTörlési tervhez: <code>/loki The Vampire Diaries</code> vagy <code>/loki missing</code>")
+                await self.send_message(chat_id, "\n".join(lines))
+                return
+            if arg.lower() == "missing":
+                res = await self.loki.prepare_missing_torrents_plan(send_telegram_buttons=True)
+                if not res.get("found"):
+                    await self.send_message(chat_id, res.get("message", "Nincs találat."))
+                return
+            res = await self.loki.prepare_delete_plan(arg, send_telegram_buttons=True)
+            if not res.get("found"):
+                await self.send_message(chat_id, f"😈 {html.escape(res.get('message', 'Nincs találat.'))}")
             return
 
         if cmd_lower == "/request":
@@ -766,6 +813,30 @@ class OdinTelegramBot:
                     f"⏳ <b>{html.escape(state['title'])} ({state['year']})</b> [{html.escape(profile_name)}] elküldve jóváhagyásra!",
                 )
                 await self._send_admin_approval_prompt(req_id, state, user_record, profile_name)
+            return
+
+        # Loki delete plan confirmation callbacks (`loki_go:<id>` / `loki_no:<id>`)
+        if (data.startswith("loki_go:") or data.startswith("loki_no:")) and user_record["role"] == "admin":
+            action, plan_id = data.split(":", 1)
+            if not self.loki:
+                return
+            if action == "loki_no":
+                self.loki.cancel_plan(plan_id)
+                await self.edit_message(chat_id, msg_id, f"🛡️ <b>Loki terv #{plan_id} visszavonva.</b> Semmi nem lett törölve.")
+                return
+            await self.edit_message(chat_id, msg_id, f"🔥 <b>Loki dolgozik (#{plan_id})...</b> Törlés és Plex scan folyamatban...")
+            res = await self.loki.execute_plan(plan_id, approved_by=f"telegram:{uid}")
+            lines = [f"😈 <b>Loki végzett (#{plan_id})!</b>"]
+            for d_item in res.get("deleted") or []:
+                lines.append(f"✅ {html.escape(d_item)}")
+            for err in res.get("errors") or []:
+                lines.append(f"❌ {html.escape(err)}")
+            if res.get("actual_freed_gb") is not None:
+                lines.append(
+                    f"\n💾 <b>Ténylegesen felszabadult hely: +{res['actual_freed_gb']} GB</b> "
+                    f"(most szabad: {res.get('after_free_gb')} GB)"
+                )
+            await self.edit_message(chat_id, msg_id, "\n".join(lines))
             return
 
         # Admin approval callbacks (`approve:<req_id>` / `decline:<req_id>`)

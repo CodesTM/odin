@@ -13,6 +13,7 @@ from odin import __version__
 from odin.config import OdinSettings
 from odin.huginn import HuginnSentinel
 from odin.llm import OdinBrain
+from odin.loki import LokiCleaner
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 from odin.telegram_bot import OdinTelegramBot
@@ -30,8 +31,10 @@ def build_odin_app(settings: OdinSettings) -> FastAPI:
         default_auto_approve=settings.requester_auto_approve,
     )
     mcp_hub = MCPHub(settings.mcp_servers())
-    brain = OdinBrain(settings, mcp_hub, memory)
-    telegram_bot = OdinTelegramBot(settings, mcp_hub, memory, brain)
+    loki = LokiCleaner(mcp_hub, memory)
+    brain = OdinBrain(settings, mcp_hub, memory, loki=loki)
+    telegram_bot = OdinTelegramBot(settings, mcp_hub, memory, brain, loki=loki)
+    loki.attach_notifier(telegram_bot.notify_admins)
     huginn = HuginnSentinel(
         settings,
         mcp_hub,
@@ -48,6 +51,7 @@ def build_odin_app(settings: OdinSettings) -> FastAPI:
         brain=brain,
         huginn=huginn,
         telegram_bot=telegram_bot,
+        loki=loki,
     )
 
     @asynccontextmanager

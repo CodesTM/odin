@@ -16,6 +16,7 @@ from odin import __version__
 from odin.config import OdinSettings
 from odin.huginn import HuginnSentinel
 from odin.llm import OdinBrain
+from odin.loki import LokiCleaner
 from odin.mcp_hub import MCPHub
 from odin.memory import MuninnMemory
 from odin.telegram_bot import OdinTelegramBot
@@ -272,6 +273,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section class="card wide">
+    <h2>😈 Loki — Jóváhagyásra váró törlési tervek</h2>
+    <div class="list" id="lokiList"></div>
+  </section>
+
+  <section class="card wide">
     <h2>📜 Huginn Incidens-napló</h2>
     <div class="list" id="incList"></div>
   </section>
@@ -286,8 +292,8 @@ async function api(path, opts = {}) {
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 async function loadAll() {
-  const [st, ov, mems, users, incs] = await Promise.all([
-    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents')
+  const [st, ov, mems, users, incs, loki] = await Promise.all([
+    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans')
   ]);
 
   document.getElementById('headerBadges').innerHTML = `
@@ -329,6 +335,10 @@ async function loadAll() {
   document.getElementById('userList').innerHTML = (users.users || []).map(u =>
     `<div class="item"><span><b>${esc(u.display_name||'-')}</b> (<code>${u.telegram_id}</code>) · ${esc(u.role)}</span><button class="danger" onclick="delUser(${u.telegram_id})">✕</button></div>`
   ).join('') || '<div class="item"><span class="sub">Még nincs Telegram user.</span></div>';
+
+  document.getElementById('lokiList').innerHTML = (loki.plans || []).map(p =>
+    `<div class="item"><div><b>#${esc(p.plan_id)} ${esc(p.query)}</b> (~${p.estimated_freed_gb} GB)<div class="sub">${(p.movies||[]).length} film · ${(p.series||[]).length} sorozat · ${(p.torrents||[]).length} torrent</div></div><div class="row"><button class="danger" onclick="lokiExec('${esc(p.plan_id)}')">🔥 Törölheted</button><button class="sec" onclick="lokiCancel('${esc(p.plan_id)}')">Mégse</button></div></div>`
+  ).join('') || '<div class="item"><span class="sub">Loki láncra van verve — nincs függő törlési terv.</span></div>';
 
   document.getElementById('incList').innerHTML = (incs.incidents || []).map(i =>
     `<div class="item"><div><b>[${esc(i.severity)}] ${esc(i.title)}</b><div class="sub">${esc(i.created_at)} · ${esc(i.action_taken||i.details)}</div></div></div>`
@@ -384,6 +394,14 @@ async function addUser() {
   loadAll();
 }
 async function delUser(id) { await api('/api/users/' + id, { method: 'DELETE' }); loadAll(); }
+async function lokiExec(pid) {
+  const out = document.getElementById('actionOutput');
+  out.style.display = 'block'; out.textContent = 'Loki végrehajtja a törlést...';
+  const r = await api('/api/loki/plans/' + pid + '/execute', { method: 'POST' });
+  out.textContent = JSON.stringify(r, null, 2);
+  loadAll();
+}
+async function lokiCancel(pid) { await api('/api/loki/plans/' + pid + '/cancel', { method: 'POST' }); loadAll(); }
 async function changePw() {
   const cur = document.getElementById('curPw').value;
   const nw = document.getElementById('newPw').value;
@@ -416,6 +434,7 @@ def create_web_app(
     brain: OdinBrain,
     huginn: HuginnSentinel,
     telegram_bot: OdinTelegramBot,
+    loki: LokiCleaner,
 ) -> FastAPI:
     """Create the password-protected FastAPI app serving Odin Command Center."""
     app = FastAPI(title="Odin Command Center", version=__version__)
@@ -583,5 +602,17 @@ def create_web_app(
     @app.post("/api/actions/refresh-mcp", dependencies=[Depends(require_auth)])
     async def api_refresh_mcp() -> dict[str, Any]:
         return await mcp_hub.refresh_tools()
+
+    @app.get("/api/loki/plans", dependencies=[Depends(require_auth)])
+    async def api_loki_plans() -> dict[str, Any]:
+        return {"plans": loki.list_pending_plans()}
+
+    @app.post("/api/loki/plans/{plan_id}/execute", dependencies=[Depends(require_auth)])
+    async def api_loki_execute(plan_id: str) -> dict[str, Any]:
+        return await loki.execute_plan(plan_id, approved_by="web:admin")
+
+    @app.post("/api/loki/plans/{plan_id}/cancel", dependencies=[Depends(require_auth)])
+    async def api_loki_cancel(plan_id: str) -> dict[str, Any]:
+        return loki.cancel_plan(plan_id)
 
     return app

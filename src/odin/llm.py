@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from odin.config import OdinSettings
+from odin.loki import LokiCleaner
 from odin.mcp_hub import DiscoveredTool, MCPHub
 from odin.memory import MuninnMemory
 
@@ -21,7 +22,45 @@ logger = logging.getLogger("odin.llm")
 
 MAX_TOOL_ROUNDS = 8
 
+# Destructive MCP tools are NEVER callable directly by the LLM; all deletions go via Loki!
+BLOCKED_DIRECT_MCP_TOOLS = frozenset(
+    {
+        "radarr_delete_movie",
+        "sonarr_delete_series",
+        "qbit_delete_torrents",
+        "remove_app",
+    }
+)
+
 BUILTIN_MUNINN_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "loki_prepare_delete",
+        "description": (
+            "Delegate media deletion to Loki. Searches Radarr, Sonarr, and matching qBittorrent "
+            "torrents (hardlink-aware), checks seed ratios for nCore HnR, and sends an approval "
+            "button to Admin. NEVER deletes until Admin clicks approve."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Movie or TV series title to prepare for deletion (e.g. 'The Vampire Diaries' or 'Westworld').",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "loki_prepare_missing_torrents",
+        "description": "Ask Loki to prepare a cleanup plan for broken missingFiles torrents in qBittorrent (awaits Admin confirmation button).",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "loki_storage_audit",
+        "description": "Ask Loki for a storage audit showing disk free space, largest movies/series, and broken missingFiles torrents.",
+        "parameters": {"type": "object", "properties": {}},
+    },
     {
         "name": "muninn_remember",
         "description": "Save a persistent rule, preference, or fact to Odin's Muninn long-term memory.",
@@ -127,11 +166,16 @@ class OdinBrain:
     """Provider-agnostic LLM orchestrator backed by MCPHub and MuninnMemory."""
 
     def __init__(
-        self, settings: OdinSettings, mcp_hub: MCPHub, memory: MuninnMemory
+        self,
+        settings: OdinSettings,
+        mcp_hub: MCPHub,
+        memory: MuninnMemory,
+        loki: LokiCleaner | None = None,
     ) -> None:
         self.settings = settings
         self.mcp = mcp_hub
         self.memory = memory
+        self.loki = loki
         self._client = httpx.AsyncClient(timeout=60.0)
 
     async def aclose(self) -> None:
@@ -148,6 +192,7 @@ class OdinBrain:
             "- Használd az MCP eszközeidet valós adatok lekérésére — soha ne találj ki adatot vagy státuszt!\n"
             "- Soha ne indítsd újra a Plexet, ha aktív stream fut rajta, hacsak az Admin kifejezetten nem kéri.\n"
             "- Ha az Admin egy tartós preferenciát vagy szabályt mond, mentsd el a `muninn_remember` eszközzel.\n"
+            "- Ha az Admin filmet, sorozatot vagy torrentet akar törölni, MINDIG a `loki_prepare_delete` (vagy `loki_prepare_missing_torrents`) eszközt hívd meg — Loki összeállítja a tervet és jóváhagyó gombot küld neki!\n"
             "- Mindig röviden, átlátható pontokban válaszolj.\n\n"
             f"Muninn tartós memória (mentett szabályok):\n{memories_block}"
         )
@@ -155,6 +200,8 @@ class OdinBrain:
     def _collect_tools(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = list(BUILTIN_MUNINN_TOOLS)
         for t in self.mcp.list_tools():
+            if t.tool_name in BLOCKED_DIRECT_MCP_TOOLS:
+                continue
             tools.append(
                 {
                     "name": t.tool_name,
@@ -165,6 +212,18 @@ class OdinBrain:
         return tools
 
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> Any:
+        if name == "loki_prepare_delete":
+            if self.loki is None:
+                return {"error": "Loki module is not attached."}
+            return await self.loki.prepare_delete_plan(str(args.get("query", "")))
+        if name == "loki_prepare_missing_torrents":
+            if self.loki is None:
+                return {"error": "Loki module is not attached."}
+            return await self.loki.prepare_missing_torrents_plan()
+        if name == "loki_storage_audit":
+            if self.loki is None:
+                return {"error": "Loki module is not attached."}
+            return await self.loki.storage_audit()
         if name == "muninn_remember":
             return self.memory.add_memory(
                 content=str(args.get("content", "")),
