@@ -5,6 +5,7 @@ Supports full multi-turn MCP tool calling + built-in Muninn memory tools.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime
@@ -21,6 +22,7 @@ from odin.memory import MuninnMemory
 logger = logging.getLogger("odin.llm")
 
 MAX_TOOL_ROUNDS = 8
+TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 # Destructive or high-impact MCP tools are NEVER callable directly by the LLM; gated via Loki / Admin buttons!
 BLOCKED_DIRECT_MCP_TOOLS = frozenset(
@@ -280,6 +282,64 @@ class OdinBrain:
         self.memory.append_chat(session_id, "assistant", reply)
         return reply
 
+    def _gemini_model_chain(self) -> list[str]:
+        chain = [self.settings.llm_model.strip()]
+        for part in self.settings.llm_fallback_models.split(","):
+            m = part.strip()
+            if m and m not in chain:
+                chain.append(m)
+        return [m for m in chain if m]
+
+    async def _gemini_post_with_fallback(self, payload: dict[str, Any]) -> httpx.Response:
+        """Call Gemini generateContent with short backoff retry and automatic fallback models."""
+        models = self._gemini_model_chain()
+        last_err: str = "No Gemini models configured."
+
+        for m_idx, model in enumerate(models):
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
+            )
+            attempts = 2 if m_idx == 0 else 1
+            for attempt in range(attempts):
+                try:
+                    resp = await self._client.post(
+                        url, params={"key": self.settings.llm_api_key}, json=payload
+                    )
+                except httpx.RequestError as exc:
+                    last_err = f"Gemini connection error on {model}: {exc.__class__.__name__}"
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+
+                if resp.status_code < 400:
+                    if m_idx > 0:
+                        logger.info("Gemini fallback succeeded with model '%s'", model)
+                    return resp
+
+                last_err = f"Gemini API HTTP {resp.status_code}: {resp.text[:400]}"
+                if resp.status_code in TRANSIENT_HTTP_STATUSES:
+                    logger.warning(
+                        "Gemini model '%s' returned HTTP %s (attempt %d/%d) — retrying/falling back",
+                        model,
+                        resp.status_code,
+                        attempt + 1,
+                        attempts,
+                    )
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(1.2)
+                        continue
+                    break
+                # On 404 (model unavailable/retired), try the next fallback model
+                if resp.status_code == 404:
+                    logger.warning("Gemini model '%s' returned 404 — trying fallback", model)
+                    break
+                # Hard client error (e.g. 400/401/403) — fail fast without retrying
+                raise RuntimeError(last_err)
+
+        raise RuntimeError(last_err)
+
     async def summarize_text(self, instruction: str, text: str) -> str | None:
         """One-shot non-tool summarization (e.g. Immich release notes or crash logs)."""
         if not self.settings.llm_enabled:
@@ -287,16 +347,9 @@ class OdinBrain:
         prompt = f"{instruction}\n\n---\n{text[:8000]}"
         try:
             if self.settings.llm_provider.lower() == "gemini":
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{self.settings.llm_model}:generateContent"
+                resp = await self._gemini_post_with_fallback(
+                    {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
                 )
-                resp = await self._client.post(
-                    url,
-                    params={"key": self.settings.llm_api_key},
-                    json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
-                )
-                resp.raise_for_status()
                 data = resp.json()
                 parts = data["candidates"][0]["content"].get("parts", [])
                 return "".join(p.get("text", "") for p in parts).strip() or None
@@ -320,10 +373,6 @@ class OdinBrain:
             return None
 
     async def _chat_gemini(self, history: list[dict[str, Any]], user_message: str) -> str:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.settings.llm_model}:generateContent"
-        )
         raw_tools = self._collect_tools()
         function_declarations = [
             {
@@ -346,11 +395,7 @@ class OdinBrain:
                 "contents": contents,
                 "tools": [{"functionDeclarations": function_declarations}],
             }
-            resp = await self._client.post(
-                url, params={"key": self.settings.llm_api_key}, json=payload
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:400]}")
+            resp = await self._gemini_post_with_fallback(payload)
 
             data = resp.json()
             candidates = data.get("candidates") or []
@@ -469,20 +514,12 @@ class OdinBrain:
         )
         try:
             if self.settings.llm_provider.lower() == "gemini":
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{self.settings.llm_model}:generateContent"
-                )
-                resp = await self._client.post(
-                    url,
-                    params={"key": self.settings.llm_api_key},
-                    json={
+                resp = await self._gemini_post_with_fallback(
+                    {
                         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 120},
-                    },
+                    }
                 )
-                if resp.status_code >= 400:
-                    return []
                 cands = resp.json().get("candidates") or []
                 parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
                 raw_text = "".join(p.get("text", "") for p in parts).strip()
