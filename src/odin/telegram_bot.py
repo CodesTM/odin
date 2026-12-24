@@ -701,6 +701,21 @@ class OdinTelegramBot:
                     corrected_from = query
                 results = merged[:5]
 
+        # Layer 3: Deterministic franchise prefix fallback (works even if LLM is down!)
+        if not results:
+            words = cleaned_query.split()
+            if len(words) >= 3:
+                prefix = " ".join(words[:2])
+                try:
+                    pref_res = await self.mcp.call_tool("seerr_search", {"query": prefix, "limit": 5})
+                    pref_hits = [r for r in (pref_res if isinstance(pref_res, list) else []) if r.get("media_type") in ("movie", "tv")]
+                    if pref_hits:
+                        results = pref_hits[:5]
+                        corrected_from = query
+                        suggested_titles = [prefix]
+                except Exception:  # noqa: BLE001
+                    pass
+
         if not results:
             await self.send_message(
                 chat_id,

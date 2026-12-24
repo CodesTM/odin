@@ -502,22 +502,24 @@ class OdinBrain:
         return "Elértem a maximális eszköz-hívási kört erre a kérdésre."
 
     async def suggest_media_titles(self, raw_query: str) -> list[str]:
-        """Fast 1-shot LLM typo/title correction returning up to 3 exact movie/TV titles."""
+        """Fast 1-shot LLM typo/title correction returning up to 4 exact official EN + HU movie/TV titles."""
         if not self.settings.llm_enabled or not raw_query.strip():
             return []
         prompt = (
-            "The user searched for a movie or TV series, possibly with typos, missing accents, "
-            "Hungarian/English mix, or extra quality/format words.\n"
+            "The user searched for a movie or TV series (often Hungarian, English, or a mixed HU+EN title "
+            "with typos, wrong spacing like 'vadonat új' vs 'vadonatúj', missing accents, or extra quality words).\n"
             f"Query: {raw_query.strip()!r}\n"
-            "Return ONLY a JSON array of up to 3 most likely exact official English movie/TV titles "
-            "(no markdown, no explanation). Example: [\"The Green Mile\"]"
+            "Return ONLY a JSON array of up to 4 exact official titles — include BOTH the likely official "
+            "English title AND the properly spelled official Hungarian title (no markdown, no explanation). "
+            "Example for 'Spider man vadonat új nap': "
+            "[\"Spider-Man: Brand New Day\", \"Pókember: Vadonatúj nap\", \"Spider-Man\"]"
         )
         try:
             if self.settings.llm_provider.lower() == "gemini":
                 resp = await self._gemini_post_with_fallback(
                     {
                         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 120},
+                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 160},
                     }
                 )
                 cands = resp.json().get("candidates") or []
@@ -535,7 +537,7 @@ class OdinBrain:
                         "model": self.settings.llm_model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.1,
-                        "max_tokens": 120,
+                        "max_tokens": 160,
                     },
                 )
                 if resp.status_code >= 400:
@@ -553,7 +555,7 @@ class OdinBrain:
             if start != -1 and end != -1 and end > start:
                 parsed = json.loads(cleaned[start : end + 1])
                 if isinstance(parsed, list):
-                    return [str(x).strip() for x in parsed if str(x).strip()][:3]
+                    return [str(x).strip() for x in parsed if str(x).strip()][:4]
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Title suggestion fallback error: %s", exc)
+            logger.warning("Title suggestion fallback error: %s", exc)
         return []
