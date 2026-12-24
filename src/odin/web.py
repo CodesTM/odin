@@ -194,6 +194,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     table.req-tbl tr:hover td { background: rgba(56,189,248,.05); }
     .sz { font-weight: 700; color: var(--accent); white-space: nowrap; }
     .sz.zero { color: var(--muted); font-weight: 400; }
+    .user-stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+    .ustat { position: relative; background: var(--card2); border: 1px solid var(--border); border-radius: 12px;
+             padding: 10px 12px; cursor: default; transition: border-color .15s; }
+    .ustat:hover { border-color: var(--accent); z-index: 20; }
+    .ustat-name { font-weight: 700; font-size: 0.92rem; color: var(--text); }
+    .ustat-meta { font-size: 0.78rem; color: var(--accent); margin-top: 3px; }
+    .ustat-tip { display: none; position: absolute; left: 0; top: calc(100% + 6px); min-width: 260px; max-width: 340px;
+                 background: #0c121d; border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
+                 box-shadow: 0 10px 28px rgba(0,0,0,.55); font-size: 0.78rem; color: var(--text); z-index: 30; }
+    .ustat:hover .ustat-tip { display: block; }
+    .ustat-tip ul { margin: 6px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
+    .ustat-tip li { color: #cbd5e1; }
+    .upcoming-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .up-sub { font-size: 0.82rem; font-weight: 700; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
     #chatLog { background: #0c121d; border: 1px solid var(--border); border-radius: 10px;
                padding: 12px; height: 260px; overflow-y: auto; font-size: 0.86rem; white-space: pre-wrap; }
     .msg-u { color: var(--accent); margin-bottom: 8px; }
@@ -265,6 +279,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </h2>
     <div class="grid-sm" id="hdGrid"></div>
     <div class="list" id="hdAlertsList" style="max-height:150px"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>
+      <span>📊 Plex Statisztikák (utóbbi 30 nap)</span>
+      <span class="sub">Vidd az egeret egy userre a megnézett címekért</span>
+    </h2>
+    <div class="user-stats-grid" id="plexUserStats"></div>
+    <div class="grid-sm" id="plexTopMedia"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>
+      <span>🗓️ Hamarosan érkező & Ajánlott (Plex ízlés alapján)</span>
+      <button class="sec" onclick="refreshUpcomingAi()">🔄 Új AI ajánlás</button>
+    </h2>
+    <div class="upcoming-cols">
+      <div>
+        <div class="up-sub">📅 Radarr / Sonarr Naptár</div>
+        <div class="list" id="upcomingCalList" style="max-height:240px"></div>
+      </div>
+      <div>
+        <div class="up-sub">✨ Nektek szóló (Plex szokások alapján)</div>
+        <div class="list" id="upcomingAiList" style="max-height:240px"></div>
+      </div>
+    </div>
   </section>
 
   <section class="card wide">
@@ -342,8 +382,8 @@ async function api(path, opts = {}) {
 function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
 async function loadAll() {
-  const [st, ov, mems, users, incs, loki, reqs, hd] = await Promise.all([
-    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans'), api('/api/requests'), api('/api/heimdall')
+  const [st, ov, mems, users, incs, loki, reqs, hd, pstats, upc] = await Promise.all([
+    api('/health'), api('/api/overview'), api('/api/memories'), api('/api/users'), api('/api/incidents'), api('/api/loki/plans'), api('/api/requests'), api('/api/heimdall'), api('/api/plex-stats'), api('/api/upcoming')
   ]);
 
   document.getElementById('headerBadges').innerHTML = `
@@ -423,6 +463,9 @@ async function loadAll() {
     ).join('') || '<div class="item"><span class="sub">✅ Nincs friss Heimdall riasztás.</span></div>';
   }
 
+  renderPlexStats(pstats);
+  renderUpcoming(upc);
+
   document.getElementById('reqStatsBadges').innerHTML = (reqs.stats || []).map(s =>
     `<span class="badge ok">${esc(s.requester_name)}: ${s.total} db · ${Number(s.total_gb || 0).toFixed(1)} GB</span>`
   ).join('');
@@ -438,6 +481,51 @@ async function loadAll() {
   document.getElementById('incList').innerHTML = (incs.incidents || []).map(i =>
     `<div class="item"><div><b>[${esc(i.severity)}] ${esc(i.title)}</b><div class="sub">${esc(i.created_at)} · ${esc(i.action_taken||i.details)}</div></div></div>`
   ).join('') || '<div class="item"><span class="sub">Még nincs rögzített incidens — minden tiszta!</span></div>';
+}
+
+function fmtMin(m) {
+  const tot = Math.round(Number(m || 0));
+  const h = Math.floor(tot / 60);
+  const mm = tot % 60;
+  return h > 0 ? `${h} ó ${mm} p` : `${mm} perc`;
+}
+function renderPlexStats(ps) {
+  const uGrid = document.getElementById('plexUserStats');
+  const mGrid = document.getElementById('plexTopMedia');
+  const users = (ps && ps.users) || [];
+  if (!users.length) {
+    uGrid.innerHTML = '<div class="pill"><span class="sub">Nincs Tautulli statisztika az elmúlt 30 napból.</span></div>';
+  } else {
+    uGrid.innerHTML = users.map(u => {
+      const titles = (u.watched || []).map(t => `<li>${esc(t)}</li>`).join('') || '<li>Nincs részletes előzmény</li>';
+      return `<div class="ustat">
+        <div class="ustat-name">👤 ${esc(u.user)}</div>
+        <div class="ustat-meta">⏱️ ${fmtMin(u.duration_min)} · ▶️ ${u.plays} lejátszás</div>
+        <div class="ustat-tip"><b>Legutóbbi nézett tartalmak:</b><ul>${titles}</ul></div>
+      </div>`;
+    }).join('');
+  }
+  const top = (ps && ps.top_media) || [];
+  mGrid.innerHTML = top.slice(0, 6).map(x =>
+    `<div class="pill"><b>${x.kind==='tv'?'📺':'🎬'} ${esc(x.title)}</b><div class="sub">${x.plays} play · ${fmtMin(x.duration_min)}</div></div>`
+  ).join('');
+}
+function renderUpcoming(u) {
+  const calEl = document.getElementById('upcomingCalList');
+  const aiEl = document.getElementById('upcomingAiList');
+  const cal = (u && u.calendar) || [];
+  calEl.innerHTML = cal.map(c =>
+    `<div class="item"><div><b>${c.kind==='tv'?'📺':'🎬'} ${esc(c.title)}</b><div class="sub">${esc(c.date)} · ${esc(c.detail||'')}</div></div></div>`
+  ).join('') || '<div class="item"><span class="sub">Nincs közelgő megjelenés a naptárban.</span></div>';
+  const recs = (u && u.recommendations) || [];
+  aiEl.innerHTML = recs.map(r =>
+    `<div class="item"><div><b>${r.type==='tv'?'📺':'🎬'} ${esc(r.title)}</b> ${r.year?`<span class="sub">(${esc(r.year)})</span>`:''}<div class="sub">${esc(r.reason||'')}</div></div></div>`
+  ).join('') || '<div class="item"><span class="sub">Nyomj az "Új AI ajánlás" gombra a javaslatokhoz!</span></div>';
+}
+async function refreshUpcomingAi() {
+  document.getElementById('upcomingAiList').innerHTML = '<div class="item"><span class="sub">✨ AI ajánlások frissítése...</span></div>';
+  const u = await api('/api/upcoming?refresh=true');
+  renderUpcoming(u);
 }
 
 function renderRequests() {
@@ -706,6 +794,148 @@ def create_web_app(
     @app.get("/api/incidents", dependencies=[Depends(require_auth)])
     async def api_incidents(limit: int = 30) -> dict[str, Any]:
         return {"incidents": memory.list_incidents(limit=limit)}
+
+    @app.get("/api/plex-stats", dependencies=[Depends(require_auth)])
+    async def api_plex_stats(days: int = 30) -> dict[str, Any]:
+        async def _safe(tool: str, args: dict[str, Any]) -> Any:
+            try:
+                return await mcp_hub.call_tool(tool, args)
+            except Exception:  # noqa: BLE001
+                return None
+
+        home_stats, hist_res = await asyncio.gather(
+            _safe("tautulli_home_stats", {"time_range": max(1, min(days, 365)), "stats_count": 10}),
+            _safe("tautulli_history", {"length": 100}),
+        )
+
+        # Build recent watched titles list per user from Tautulli history
+        watched_by_user: dict[str, list[str]] = {}
+        for h in ((hist_res.get("history") if isinstance(hist_res, dict) else []) or []):
+            uname = str(h.get("user") or "").strip()
+            title = str(h.get("title") or "").strip()
+            if not uname or not title:
+                continue
+            bucket = watched_by_user.setdefault(uname, [])
+            if title not in bucket and len(bucket) < 10:
+                bucket.append(title)
+
+        users_out: list[dict[str, Any]] = []
+        top_media: list[dict[str, Any]] = []
+
+        blocks = home_stats if isinstance(home_stats, list) else []
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            sid = str(blk.get("stat_id") or "")
+            rows = blk.get("rows") or []
+            if sid == "top_users":
+                for r in rows:
+                    uname = str(r.get("title") or "?").strip()
+                    users_out.append(
+                        {
+                            "user": uname,
+                            "plays": int(r.get("total_plays") or 0),
+                            "duration_min": float(r.get("total_duration_min") or 0.0),
+                            "watched": watched_by_user.get(uname, []),
+                        }
+                    )
+            elif sid in ("top_movies", "popular_movies", "top_tv", "popular_tv") and len(top_media) < 8:
+                kind = "tv" if "tv" in sid else "movie"
+                for r in rows[:3]:
+                    title = str(r.get("title") or "").strip()
+                    if title and not any(x["title"] == title for x in top_media):
+                        top_media.append(
+                            {
+                                "title": title,
+                                "kind": kind,
+                                "plays": int(r.get("total_plays") or 0),
+                                "duration_min": float(r.get("total_duration_min") or 0.0),
+                            }
+                        )
+
+        return {"days": days, "users": users_out, "top_media": top_media[:6]}
+
+    @app.get("/api/upcoming", dependencies=[Depends(require_auth)])
+    async def api_upcoming(refresh: bool = False) -> dict[str, Any]:
+        import json as _json
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo as _ZI
+
+        async def _safe(tool: str, args: dict[str, Any]) -> Any:
+            try:
+                return await mcp_hub.call_tool(tool, args)
+            except Exception:  # noqa: BLE001
+                return None
+
+        rad_cal, son_cal, home_stats = await asyncio.gather(
+            _safe("radarr_calendar", {"days": 90}),
+            _safe("sonarr_calendar", {"days": 30}),
+            _safe("tautulli_home_stats", {"time_range": 60, "stats_count": 8}),
+        )
+
+        cal_items: list[dict[str, str]] = []
+        for m in (rad_cal if isinstance(rad_cal, list) else [])[:10]:
+            title = str(m.get("title") or "").strip()
+            dt_s = str(m.get("release_date") or m.get("in_cinemas") or m.get("digital_release") or "")[:10]
+            if title:
+                cal_items.append({"kind": "movie", "title": title, "date": dt_s or "hamarosan", "detail": "Film (Radarr)"})
+        for ep in (son_cal if isinstance(son_cal, list) else [])[:12]:
+            st = str(ep.get("series_title") or "").strip()
+            snum = ep.get("season")
+            enum = ep.get("episode")
+            dt_s = str(ep.get("air_date_utc") or "")[:10]
+            if st:
+                code = f"S{int(snum):02d}E{int(enum):02d}" if snum is not None and enum is not None else "új rész"
+                cal_items.append({"kind": "tv", "title": f"{st} {code}", "date": dt_s or "hamarosan", "detail": str(ep.get("episode_title") or "")[:40]})
+        cal_items.sort(key=lambda x: x["date"])
+
+        # Cached daily AI recommendations based on Plex viewing habits
+        today = _dt.now(_ZI(settings.tz)).strftime("%Y-%m-%d")
+        cache_key = "upcoming_ai_recs"
+        cached = memory.get_kv(cache_key)
+        recs: list[dict[str, str]] = []
+        if not refresh and isinstance(cached, dict) and cached.get("date") == today:
+            recs = cached.get("items") or []
+        elif settings.llm_enabled:
+            watched_titles: list[str] = []
+            for blk in (home_stats if isinstance(home_stats, list) else []):
+                if isinstance(blk, dict) and blk.get("stat_id") in ("top_movies", "popular_movies", "top_tv", "popular_tv"):
+                    for r in (blk.get("rows") or [])[:5]:
+                        t = str(r.get("title") or "").strip()
+                        if t and t not in watched_titles:
+                            watched_titles.append(t)
+            if watched_titles:
+                prompt = (
+                    "Based on these popular movies/TV shows watched on a Hungarian family Plex server:\n"
+                    + ", ".join(watched_titles[:12])
+                    + "\nSuggest 5 upcoming or recently released movies/TV shows (2025-2026) that match their taste. "
+                    "Return ONLY a JSON array of objects with keys: title, year, type ('movie' or 'tv'), reason (short Hungarian sentence, max 12 words)."
+                )
+                raw = await brain.summarize_text("Return ONLY valid JSON array, no markdown.", prompt)
+                if raw:
+                    try:
+                        cleaned = raw.strip()
+                        s_i = cleaned.find("[")
+                        e_i = cleaned.rfind("]")
+                        if s_i != -1 and e_i > s_i:
+                            parsed = _json.loads(cleaned[s_i : e_i + 1])
+                            if isinstance(parsed, list):
+                                recs = [
+                                    {
+                                        "title": str(x.get("title") or ""),
+                                        "year": str(x.get("year") or ""),
+                                        "type": "tv" if x.get("type") == "tv" else "movie",
+                                        "reason": str(x.get("reason") or ""),
+                                    }
+                                    for x in parsed
+                                    if isinstance(x, dict) and x.get("title")
+                                ][:5]
+                    except Exception:  # noqa: BLE001
+                        recs = []
+            if recs:
+                memory.set_kv(cache_key, {"date": today, "items": recs})
+
+        return {"calendar": cal_items[:12], "recommendations": recs}
 
     @app.get("/api/heimdall", dependencies=[Depends(require_auth)])
     async def api_heimdall_status() -> dict[str, Any]:
