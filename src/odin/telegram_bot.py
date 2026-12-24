@@ -286,6 +286,7 @@ class OdinTelegramBot:
                 "🦉 <b>ODIN 1.6 — Admin Parancsok</b>\n\n"
                 "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (okos keresés + typo javítás)\n"
                 "• <code>/pack &lt;sorozatnév&gt;</code> — nCore/Prowlarr több évados pack kereső (S01-S04 → qBit <code>tv</code>)\n"
+                "• <code>/plexstats</code> — Élő + 30 napos Plex használat | <code>/plexnotify on|off</code>\n"
                 "• <code>/requests</code> — Ki mit kért napló | <code>/myrequests</code> — Saját kéréseid\n"
                 "• <code>/loki</code> — Tárhely audit | <code>/loki &lt;cím&gt;</code> — Törlési terv | <code>/loki missing</code>\n"
                 "• <code>/brief</code> vagy <code>/status</code> — Azonnali élő briefing\n"
@@ -297,6 +298,29 @@ class OdinTelegramBot:
                 "• <code>/clear</code> — Chat előzmény törlése\n\n"
                 "💬 Bármilyen más üzenettel közvetlenül chatelhetsz Odin AI agyával!",
             )
+            return
+
+        if cmd_lower == "/plexnotify":
+            parts = text.split()
+            arg = parts[1].lower() if len(parts) > 1 else ""
+            if arg in ("on", "be", "1", "true"):
+                self.memory.set_kv("plex_play_notify_enabled", True)
+                await self.send_message(chat_id, "▶️ <b>Élő Plex lejátszás-értesítés: BEKAPCSOLVA</b>")
+                return
+            if arg in ("off", "ki", "0", "false"):
+                self.memory.set_kv("plex_play_notify_enabled", False)
+                await self.send_message(chat_id, "🔇 <b>Élő Plex lejátszás-értesítés: KIKAPCSOLVA</b>")
+                return
+            cur = bool(self.memory.get_kv("plex_play_notify_enabled", True))
+            await self.send_message(
+                chat_id,
+                f"Élő Plex lejátszás-értesítés állapota: <b>{'BE' if cur else 'KI'}</b>\n"
+                "Használat: <code>/plexnotify on</code> vagy <code>/plexnotify off</code>",
+            )
+            return
+
+        if cmd_lower == "/plexstats":
+            await self._send_plex_stats(chat_id)
             return
 
         if cmd_lower == "/pack":
@@ -1340,6 +1364,55 @@ class OdinTelegramBot:
                     f"⚠️ <b>Seerr beküldési hiba ({html.escape(requester_name)} — {html.escape(title)}):</b>\n"
                     f"<code>{html.escape(str(exc)[:300])}</code>"
                 )
+
+    async def _send_plex_stats(self, chat_id: int) -> None:
+        """Send live active Plex streams + 30-day per-user usage stats in crisp Heimdall-style format."""
+        try:
+            active_res = await self.mcp.call_tool("tautulli_active_sessions", {})
+            stats_res = await self.mcp.call_tool("tautulli_home_stats", {"time_range": 30, "stats_count": 10})
+            hist_res = await self.mcp.call_tool("tautulli_history", {"length": 60})
+        except Exception as exc:  # noqa: BLE001
+            await self.send_message(chat_id, f"❌ Nem sikerült lekérni a Plex statisztikákat: {html.escape(str(exc)[:200])}")
+            return
+
+        lines = ["📊 <b>RavenFlix — Plex Használat (30 nap)</b>"]
+
+        sessions = active_res if isinstance(active_res, list) else []
+        if sessions:
+            lines.append("\n▶️ <b>Most megy élőben:</b>")
+            for s in sessions[:6]:
+                lines.append(
+                    f"• <b>{html.escape(str(s.get('user', '?')))}</b> — "
+                    f"{html.escape(str(s.get('title', '?')))} "
+                    f"<i>({html.escape(str(s.get('player', '?')))}, <code>{html.escape(str(s.get('ip_address', '-')))}</code>)</i>"
+                )
+        else:
+            lines.append("\n⏸️ Most épp senki nem néz semmit.")
+
+        watched_by_user: dict[str, list[str]] = {}
+        for h in ((hist_res.get("history") if isinstance(hist_res, dict) else []) or []):
+            u = str(h.get("user") or "").strip()
+            t = str(h.get("title") or "").strip()
+            if u and t:
+                b = watched_by_user.setdefault(u, [])
+                if t not in b and len(b) < 3:
+                    b.append(t)
+
+        blocks = stats_res if isinstance(stats_res, list) else []
+        top_users = next((b.get("rows") or [] for b in blocks if isinstance(b, dict) and b.get("stat_id") == "top_users"), [])
+        if top_users:
+            lines.append("\n👥 <b>Felhasználók:</b>")
+            for r in top_users:
+                uname = str(r.get("title") or "?").strip()
+                plays = int(r.get("total_plays") or 0)
+                mins = round(float(r.get("total_duration_min") or 0.0))
+                h, m = divmod(mins, 60)
+                dur = f"{h} ó {m} p" if h > 0 else f"{m} perc"
+                recent = ", ".join(watched_by_user.get(uname, [])[:2])
+                rec_line = f"\n   <i>Legutóbb: {html.escape(recent)}</i>" if recent else ""
+                lines.append(f"• <b>{html.escape(uname)}</b> — {dur} · {plays} lejátszás{rec_line}")
+
+        await self.send_message(chat_id, "\n".join(lines))
 
     async def _start_pack_search(self, chat_id: int, query: str) -> None:
         """Search Prowlarr for TV multi-season / complete packs (S01-S04) and show 1-tap qBit grab buttons."""

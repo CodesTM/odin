@@ -73,6 +73,8 @@ class HuginnSentinel:
         self._notify_pack_rescue = notify_pack_rescue
         self._stop_event = asyncio.Event()
         self._last_alert_ts: dict[str, float] = {}
+        self._seen_plex_sessions: set[str] = set()
+        self._plex_sessions_seeded: bool = False
         self._http = httpx.AsyncClient(timeout=20.0)
 
     async def aclose(self) -> None:
@@ -118,6 +120,7 @@ class HuginnSentinel:
                     last_dl_poll = now_mono
                     await self.check_completed_requests()
 
+                await self.check_live_plex_sessions()
                 await self._check_daily_schedules()
             except Exception:  # noqa: BLE001
                 logger.exception("Huginn loop iteration failed")
@@ -148,6 +151,58 @@ class HuginnSentinel:
                 self.memory.set_kv("last_brief_date", today)
                 brief = await self.build_evening_brief(record_disk=True)
                 await self._notify_admins(brief)
+
+    async def check_live_plex_sessions(self) -> None:
+        """Send a one-time Telegram alert whenever a genuinely NEW live Plex stream starts (never from old history)."""
+        if not self.memory.get_kv("plex_play_notify_enabled", True):
+            return
+        try:
+            sessions = await self.mcp.call_tool("tautulli_active_sessions", {})
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(sessions, list):
+            return
+
+        current_keys: set[str] = set()
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            key = f"{s.get('session_key', '')}:{s.get('user', '')}:{s.get('title', '')}"
+            current_keys.add(key)
+
+        if not self._plex_sessions_seeded:
+            # Seed already-active streams on boot so restarts never produce fake start alerts
+            self._seen_plex_sessions = current_keys
+            self._plex_sessions_seeded = True
+            return
+
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            key = f"{s.get('session_key', '')}:{s.get('user', '')}:{s.get('title', '')}"
+            if key in self._seen_plex_sessions:
+                continue
+            state = str(s.get("state") or "").lower()
+            if state == "buffering":
+                continue
+            user = html.escape(str(s.get("user") or "?"))
+            title = html.escape(str(s.get("title") or "?"))
+            player = html.escape(str(s.get("player") or "?"))
+            ip = html.escape(str(s.get("ip_address") or "-"))
+            decision = str(s.get("transcode_decision") or "").strip()
+            res = str(s.get("video_resolution") or "").strip()
+            extra = " · ".join(x for x in (res, decision) if x)
+            extra_line = f"\nMinőség: <code>{html.escape(extra)}</code>" if extra else ""
+            await self._notify_admins(
+                f"▶️ <b>RavenFlix — Új lejátszás indult!</b>\n"
+                f"Felhasználó: <b>{user}</b>\n"
+                f"Tartalom: <b>{title}</b>\n"
+                f"Eszköz: {player}\n"
+                f"IP: <code>{ip}</code>{extra_line}"
+            )
+
+        # Keep only currently active sessions so a brand-new stream later with the same key re-alerts properly
+        self._seen_plex_sessions = current_keys
 
     async def check_completed_requests(self) -> dict[str, Any]:
         """Notify requesters on Telegram the moment their requested movie/TV show finishes downloading."""
