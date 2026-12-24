@@ -451,10 +451,11 @@ async function loadAll() {
     else { hdBadge.className = 'badge ok'; hdBadge.textContent = '🟢 Védelem: Normál'; }
 
     const authTxt = hd.auth_ok === true ? '✅ Mind védett (401)' : (hd.auth_ok === false ? '🚨 Rés észlelve!' : '⏳ Várakozik');
-    const portWarn = (hd.high_risk_ports || []).length ? `⚠️ Veszélyes: ${hd.high_risk_ports.join(',')}` : '✅ Tiszta';
+    const portList = (hd.open_ports || []).join(', ');
+    const portWarn = (hd.high_risk_ports || []).length ? `⚠️ Veszélyes: ${hd.high_risk_ports.join(',')}` : '✅ Csak LAN';
     document.getElementById('hdGrid').innerHTML = `
       <div class="pill"><b>Auth 401 pajzs</b><div class="sub">${authTxt}</div></div>
-      <div class="pill"><b>Nyitott portok</b><div class="sub">${hd.open_ports_count ?? '?'} db · ${portWarn}</div></div>
+      <div class="pill" title="Nyitott LAN portok: ${esc(portList || '-')}"><b>Nyitott portok (LAN)</b><div class="sub">${hd.open_ports_count ?? '?'} db · ${portWarn}</div></div>
       <div class="pill"><b>Tiltott IP-k (DROP)</b><div class="sub">🚫 ${hd.banned_ips_count ?? 0} tiltva · 🌍 ${hd.trusted_ips_count ?? 0} megbízható</div></div>
       <div class="pill"><b>AdGuard / CVE</b><div class="sub">🛡️ SafeBrowsing: ${hd.adguard_safebrowsing ?? 'n/a'} · CVE: ${hd.cve_new_count ?? 0}</div></div>
     `;
