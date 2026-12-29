@@ -156,11 +156,20 @@ class MuninnMemory:
                 conn.execute(
                     """
                     INSERT INTO telegram_users (telegram_id, role, display_name, auto_approve, created_at)
-                    VALUES (?, 'admin', 'Admin', 1, ?)
-                    ON CONFLICT(telegram_id) DO UPDATE SET role='admin'
+                    VALUES (?, 'admin', 'Raven', 1, ?)
+                    ON CONFLICT(telegram_id) DO UPDATE SET
+                        role='admin',
+                        display_name=CASE WHEN telegram_users.display_name IN ('', 'Admin') THEN 'Raven' ELSE telegram_users.display_name END
                     """,
                     (uid, now),
                 )
+            # Migrate any older 'Admin' request log entries to 'Raven'
+            conn.execute(
+                "UPDATE media_requests SET requester_name = 'Raven' WHERE requester_name = 'Admin'"
+            )
+            conn.execute(
+                "UPDATE pending_requests SET requester_name = 'Raven' WHERE requester_name = 'Admin'"
+            )
             for uid in requester_ids:
                 if uid in admin_ids:
                     continue

@@ -1056,7 +1056,19 @@ def create_web_app(
 
     @app.post("/api/loki/plans/{plan_id}/execute", dependencies=[Depends(require_auth)])
     async def api_loki_execute(plan_id: str) -> dict[str, Any]:
-        return await loki.execute_plan(plan_id, approved_by="web:admin")
+        plan_obj = loki.get_plan(plan_id)
+        res = await loki.execute_plan(plan_id, approved_by="web:admin")
+        if plan_obj and res.get("deleted"):
+            freed_s = (
+                f"+{res['actual_freed_gb']} GB"
+                if res.get("actual_freed_gb") is not None
+                else "?"
+            )
+            await telegram_bot.notify_admins(
+                f"🗑️ <b>Törlés végrehajtva (Raven · Web UI):</b> "
+                f"{plan_obj.get('query', '?')} ({freed_s})"
+            )
+        return res
 
     @app.post("/api/loki/plans/{plan_id}/cancel", dependencies=[Depends(require_auth)])
     async def api_loki_cancel(plan_id: str) -> dict[str, Any]:
