@@ -153,7 +153,13 @@ class LokiCleaner:
         }
 
     async def prepare_delete_plan(
-        self, query: str, *, send_telegram_buttons: bool = True
+        self,
+        query: str,
+        *,
+        send_telegram_buttons: bool = True,
+        owner_telegram_id: int | None = None,
+        owner_name: str = "",
+        media_request_id: int | None = None,
     ) -> dict[str, Any]:
         """Find matching Radarr movies, Sonarr series, and qBittorrent torrents; create a pending plan."""
         q = query.strip()
@@ -271,10 +277,13 @@ class LokiCleaner:
             "delete_files": True,
             "estimated_freed_gb": est_freed,
             "hnr_warning_count": len(low_ratio),
+            "owner_telegram_id": owner_telegram_id,
+            "owner_name": owner_name,
+            "media_request_id": media_request_id,
         }
         plan_id = self._save_plan(plan)
 
-        if send_telegram_buttons and self._notify_plan:
+        if send_telegram_buttons and self._notify_plan and owner_telegram_id is None:
             await self._notify_plan(self.format_plan_html(plan), self.plan_markup(plan_id))
 
         return {
@@ -455,6 +464,8 @@ class LokiCleaner:
         plan["approved_by"] = approved_by
         plan["actual_freed_gb"] = actual_freed
         self.memory.set_kv(f"loki_plan:{plan_id}", plan)
+        if plan.get("media_request_id") is not None and not errors:
+            self.memory.mark_media_request_status(int(plan["media_request_id"]), "deleted")
 
         self.memory.log_incident(
             severity="info",

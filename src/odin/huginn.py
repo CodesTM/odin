@@ -26,6 +26,7 @@ logger = logging.getLogger("odin.huginn")
 NotifierFn = Callable[[str], Awaitable[None]]
 UserNotifyFn = Callable[[int, str], Awaitable[Any]]
 PackRescueFn = Callable[[str, str, list[dict[str, Any]]], Awaitable[None]]
+BlockedImportFn = Callable[[list[dict[str, Any]]], Awaitable[None]]
 
 
 def _extract_disk_stats(overview: dict[str, Any]) -> dict[str, float | None]:
@@ -63,6 +64,7 @@ class HuginnSentinel:
         notify_admins: NotifierFn,
         notify_user: UserNotifyFn | None = None,
         notify_pack_rescue: PackRescueFn | None = None,
+        notify_blocked_imports: BlockedImportFn | None = None,
     ) -> None:
         self.settings = settings
         self.mcp = mcp_hub
@@ -71,6 +73,7 @@ class HuginnSentinel:
         self._notify_admins = notify_admins
         self._notify_user = notify_user
         self._notify_pack_rescue = notify_pack_rescue
+        self._notify_blocked_imports = notify_blocked_imports
         self._stop_event = asyncio.Event()
         self._last_alert_ts: dict[str, float] = {}
         self._seen_plex_sessions: set[str] = set()
@@ -115,6 +118,7 @@ class HuginnSentinel:
                 if now_mono - last_poll >= self.settings.huginn_interval_seconds:
                     last_poll = now_mono
                     await self.run_health_sweep()
+                    await self.check_blocked_imports()
 
                 if now_mono - last_dl_poll >= self.settings.download_check_interval_seconds:
                     last_dl_poll = now_mono
@@ -151,6 +155,47 @@ class HuginnSentinel:
                 self.memory.set_kv("last_brief_date", today)
                 brief = await self.build_evening_brief(record_disk=True)
                 await self._notify_admins(brief)
+
+    async def check_blocked_imports(self) -> None:
+        """Proactively alert Admin once per newly stuck Radarr/Sonarr importBlocked item with 1-tap import button."""
+        if not self._notify_blocked_imports:
+            return
+        seen: set[str] = set(self.memory.get_kv("alerted_blocked_imports") or [])
+        newly_stuck: list[dict[str, Any]] = []
+        changed = False
+        for svc, tool, id_key in (
+            ("radarr", "radarr_blocked_imports", "movie_id"),
+            ("sonarr", "sonarr_blocked_imports", "series_id"),
+        ):
+            try:
+                res = await self.mcp.call_tool(tool, {})
+                for it in res if isinstance(res, list) else []:
+                    dl_id = str(it.get("download_id") or "").strip()
+                    tid = it.get(id_key)
+                    if not dl_id or not tid:
+                        continue
+                    key = f"{svc}:{dl_id}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    changed = True
+                    newly_stuck.append(
+                        {
+                            "service": svc,
+                            "download_id": dl_id,
+                            "target_id": int(tid),
+                            "title": str(it.get("title") or "?"),
+                            "release_title": str(it.get("release_title") or ""),
+                            "size_gb": float(it.get("size_gb") or 0.0),
+                            "messages": it.get("messages") or [],
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                continue
+        if changed:
+            self.memory.set_kv("alerted_blocked_imports", sorted(seen)[-200:])
+        if newly_stuck:
+            await self._notify_blocked_imports(newly_stuck)
 
     async def check_live_plex_sessions(self) -> None:
         """Send a one-time Telegram alert whenever a genuinely NEW live Plex stream starts (never from old history)."""

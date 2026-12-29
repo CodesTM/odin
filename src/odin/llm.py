@@ -31,6 +31,8 @@ BLOCKED_DIRECT_MCP_TOOLS = frozenset(
         "sonarr_delete_series",
         "qbit_delete_torrents",
         "prowlarr_grab_to_qbit",
+        "radarr_manual_import",
+        "sonarr_manual_import",
         "remove_app",
     }
 )

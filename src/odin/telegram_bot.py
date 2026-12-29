@@ -252,26 +252,32 @@ class OdinTelegramBot:
         # --------------------------------------------------------------
         if role == "requester":
             cmd_req = text.split()[0].lower()
+            effective_name = user_record.get("display_name") or display_name
             if cmd_req in ("/start", "/help"):
                 await self.send_message(
                     chat_id,
                     "🎬 <b>Szia! Én vagyok Ratatoskr (RavenFlix Kérő Bot).</b>\n\n"
                     "Dobj be egy <b>IMDb linket</b> vagy írd be simán a film/sorozat címét "
                     "(magyarul vagy angolul — a minőséget majd gombokkal tudod kiválasztani)!\n\n"
-                    "• <code>/myrequests</code> — Saját eddigi kéréseid listája",
+                    "• <code>/myrequests</code> — Saját eddigi kéréseid listája\n"
+                    "• <code>/torles</code> (vagy <code>/loki</code>) — Saját kéréseid törlése",
                 )
                 return
             if cmd_req in ("/myrequests", "/kereseim"):
                 await self._send_user_requests(chat_id, uid, only_mine=True)
                 return
+            if cmd_req in ("/torles", "/törlés", "/loki", "/mydeletes"):
+                arg = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+                await self._start_requester_delete(chat_id, uid, effective_name, arg)
+                return
             query = text[len("/request") :].strip() if text.lower().startswith("/request") else text
             if not query or query.startswith("/"):
                 await self.send_message(
                     chat_id,
-                    "Dobj be egy IMDb linket vagy film/sorozat címet (pl. <code>The Green Mile</code> vagy <code>Fallout</code>)!",
+                    "Dobj be egy IMDb linket vagy film/sorozat címet (pl. <code>The Green Mile</code> vagy <code>Fallout</code>)!\n"
+                    "Saját kérés törléséhez: <code>/torles</code>",
                 )
                 return
-            effective_name = user_record.get("display_name") or display_name
             await self._start_request_flow(chat_id, uid, effective_name, query)
             return
 
@@ -283,8 +289,9 @@ class OdinTelegramBot:
         if cmd_lower in ("/start", "/help"):
             await self.send_message(
                 chat_id,
-                "🦉 <b>ODIN 1.6 — Admin Parancsok</b>\n\n"
+                "🦉 <b>ODIN 1.9 — Admin Parancsok</b>\n\n"
                 "• <code>/request &lt;cím vagy IMDb link&gt;</code> — Seerr kérés (okos keresés + typo javítás)\n"
+                "• <code>/imports</code> — Elakadt Radarr/Sonarr Manual Importok megoldása 1 gombbal\n"
                 "• <code>/pack &lt;sorozatnév&gt;</code> — nCore/Prowlarr több évados pack kereső (S01-S04 → qBit <code>tv</code>)\n"
                 "• <code>/plexstats</code> — Élő + 30 napos Plex használat | <code>/plexnotify on|off</code>\n"
                 "• <code>/requests</code> — Ki mit kért napló | <code>/myrequests</code> — Saját kéréseid\n"
@@ -298,6 +305,10 @@ class OdinTelegramBot:
                 "• <code>/clear</code> — Chat előzmény törlése\n\n"
                 "💬 Bármilyen más üzenettel közvetlenül chatelhetsz Odin AI agyával!",
             )
+            return
+
+        if cmd_lower in ("/imports", "/import"):
+            await self._send_blocked_imports(chat_id)
             return
 
         if cmd_lower == "/plexnotify":
@@ -1228,10 +1239,85 @@ class OdinTelegramBot:
                 )
             return
 
+        # Requester self-delete picker callback (`rdel:<req_id>`)
+        if data.startswith("rdel:"):
+            raw_id = data.split(":", 1)[1]
+            if not raw_id.isdigit() or not self.loki:
+                return
+            req_id = int(raw_id)
+            mine = self.memory.list_media_requests(telegram_id=uid, limit=100)
+            target = next((r for r in mine if int(r["id"]) == req_id and r.get("status") != "deleted"), None)
+            if not target:
+                await self.send_message(chat_id, "🔒 Csak a saját aktív kéréseidet törölheted!")
+                return
+            plan = await self.loki.prepare_delete_plan(
+                str(target["title"]),
+                send_telegram_buttons=False,
+                owner_telegram_id=uid,
+                owner_name=str(target.get("requester_name") or user_record.get("display_name") or uid),
+                media_request_id=req_id,
+            )
+            if not plan.get("found"):
+                await self.send_message(chat_id, f"😈 {html.escape(plan.get('message', 'Nem találtam a szerveren.'))}")
+                return
+            full_plan = self.loki.get_plan(plan["plan_id"])
+            if full_plan:
+                await self.send_message(
+                    chat_id,
+                    self.loki.format_plan_html(full_plan),
+                    reply_markup=self.loki.plan_markup(plan["plan_id"]),
+                )
+            return
+
+        # Manual import approval callback (`mimp:<tok>`) — Admin ONLY
+        if data.startswith("mimp:") and user_record["role"] == "admin":
+            tok = data.split(":", 1)[1]
+            imp = self._wizard.pop(tok, None)
+            if not imp:
+                await self.send_message(chat_id, "⏳ Ez az import ajánlat lejárt — futtasd a <code>/imports</code> parancsot!")
+                return
+            svc = imp["service"]
+            title = imp["title"]
+            await self.edit_message(chat_id, msg_id, f"📥 <b>Manual Import indítása ({svc}):</b> {html.escape(title)}...")
+            try:
+                if svc == "radarr":
+                    res = await self.mcp.call_tool(
+                        "radarr_manual_import",
+                        {"download_id": imp["download_id"], "movie_id": int(imp["target_id"])},
+                    )
+                else:
+                    res = await self.mcp.call_tool(
+                        "sonarr_manual_import",
+                        {"download_id": imp["download_id"], "series_id": int(imp["target_id"])},
+                    )
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"✅ <b>Manual Import elindítva ({svc.upper()})!</b>\n"
+                    f"🎬 <b>{html.escape(title)}</b> ({res.get('files_count', 1)} fájl)\n"
+                    "Pár másodperc múlva beugrik a Plex könyvtárba!",
+                )
+            except Exception as exc:  # noqa: BLE001
+                await self.edit_message(
+                    chat_id,
+                    msg_id,
+                    f"❌ Manual Import hiba ({svc}): <code>{html.escape(str(exc)[:300])}</code>",
+                )
+            return
+
         # Loki delete plan confirmation callbacks (`loki_go:<id>` / `loki_no:<id>`)
-        if (data.startswith("loki_go:") or data.startswith("loki_no:")) and user_record["role"] == "admin":
+        if data.startswith("loki_go:") or data.startswith("loki_no:"):
             action, plan_id = data.split(":", 1)
             if not self.loki:
+                return
+            plan_obj = self.loki.get_plan(plan_id)
+            if not plan_obj:
+                await self.send_message(chat_id, "Nem találtam ezt a Loki tervet.")
+                return
+            is_admin = user_record["role"] == "admin"
+            is_owner = plan_obj.get("owner_telegram_id") is not None and int(plan_obj["owner_telegram_id"]) == uid
+            if not is_admin and not is_owner:
+                await self.send_message(chat_id, "🔒 Nincs jogosultságod ehhez a törléshez!")
                 return
             if action == "loki_no":
                 self.loki.cancel_plan(plan_id)
@@ -1250,6 +1336,13 @@ class OdinTelegramBot:
                     f"(most szabad: {res.get('after_free_gb')} GB)"
                 )
             await self.edit_message(chat_id, msg_id, "\n".join(lines))
+            if not is_admin:
+                owner_lbl = html.escape(str(plan_obj.get("owner_name") or user_record.get("display_name") or uid))
+                freed_s = f"+{res['actual_freed_gb']} GB" if res.get("actual_freed_gb") is not None else "?"
+                await self.notify_admins(
+                    f"🗑️ <b>Önkiszolgáló törlés ({owner_lbl}):</b> "
+                    f"{html.escape(str(plan_obj.get('query', '?')))} ({freed_s})"
+                )
             return
 
         # Admin approval callbacks (`approve:<req_id>` / `decline:<req_id>`)
@@ -1379,6 +1472,122 @@ class OdinTelegramBot:
                     f"⚠️ <b>Seerr beküldési hiba ({html.escape(requester_name)} — {html.escape(title)}):</b>\n"
                     f"<code>{html.escape(str(exc)[:300])}</code>"
                 )
+
+    async def _start_requester_delete(
+        self, chat_id: int, uid: int, display_name: str, query: str
+    ) -> None:
+        """Strictly scoped self-service Loki delete for REQUESTER users (own requests only)."""
+        if not self.loki:
+            return
+        mine = [
+            r
+            for r in self.memory.list_media_requests(telegram_id=uid, limit=50)
+            if r.get("status") != "deleted"
+        ]
+        if not mine:
+            await self.send_message(chat_id, "ℹ️ Még nincs olyan saját aktív kérésed, amit törölhetnél.")
+            return
+
+        if not query:
+            buttons = []
+            for r in mine[:10]:
+                icon = "🎬" if r["media_type"] == "movie" else "📺"
+                label = f"🗑️ {icon} {r['title']} ({r['year']})"[:60]
+                buttons.append([{"text": label, "callback_data": f"rdel:{r['id']}"}])
+            await self.send_message(
+                chat_id,
+                "😈 <b>Loki — Saját kéréseid törlése</b>\nVálaszd ki, melyiket szeretnéd törölni (csak a sajátjaid látszanak):",
+                reply_markup={"inline_keyboard": buttons},
+            )
+            return
+
+        from odin.loki import _tokens_match
+
+        matched = [r for r in mine if _tokens_match(query, str(r.get("title") or ""))]
+        if not matched:
+            await self.send_message(
+                chat_id,
+                f"🔒 Nem találtam <i>„{html.escape(query)}”</i> című tételt a <b>saját kéréseid</b> között!\n"
+                "Használd a <code>/torles</code> parancsot a listához.",
+            )
+            return
+        target = matched[0]
+        plan = await self.loki.prepare_delete_plan(
+            str(target["title"]),
+            send_telegram_buttons=False,
+            owner_telegram_id=uid,
+            owner_name=display_name,
+            media_request_id=int(target["id"]),
+        )
+        if not plan.get("found"):
+            await self.send_message(chat_id, f"😈 {html.escape(plan.get('message', 'Nem találtam a szerveren.'))}")
+            return
+        full_plan = self.loki.get_plan(plan["plan_id"])
+        if full_plan:
+            await self.send_message(
+                chat_id,
+                self.loki.format_plan_html(full_plan),
+                reply_markup=self.loki.plan_markup(plan["plan_id"]),
+            )
+
+    async def send_blocked_import_alert(self, items: list[dict[str, Any]]) -> None:
+        """Send proactive Telegram alert with 1-tap Manual Import buttons to Admin."""
+        for admin_id in self.memory.get_admin_ids():
+            await self._render_blocked_imports(admin_id, items, is_alert=True)
+
+    async def _send_blocked_imports(self, chat_id: int) -> None:
+        items: list[dict[str, Any]] = []
+        for svc, tool, id_key in (
+            ("radarr", "radarr_blocked_imports", "movie_id"),
+            ("sonarr", "sonarr_blocked_imports", "series_id"),
+        ):
+            try:
+                res = await self.mcp.call_tool(tool, {})
+                for it in res if isinstance(res, list) else []:
+                    if it.get("download_id") and it.get(id_key):
+                        items.append(
+                            {
+                                "service": svc,
+                                "download_id": str(it["download_id"]),
+                                "target_id": int(it[id_key]),
+                                "title": str(it.get("title") or "?"),
+                                "release_title": str(it.get("release_title") or ""),
+                                "size_gb": float(it.get("size_gb") or 0.0),
+                                "messages": it.get("messages") or [],
+                            }
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Blocked import fetch failed for %s: %s", svc, exc)
+
+        if not items:
+            await self.send_message(chat_id, "✅ Nincs egyetlen elakadt Manual Import sem Radarrban vagy Sonarrban!")
+            return
+        await self._render_blocked_imports(chat_id, items, is_alert=False)
+
+    async def _render_blocked_imports(
+        self, chat_id: int, items: list[dict[str, Any]], *, is_alert: bool
+    ) -> None:
+        lines = [
+            "📥 <b>Elakadt Manual Import — Jóváhagyásra vár</b>"
+            if is_alert
+            else "📥 <b>Radarr / Sonarr Elakadt Importok</b>"
+        ]
+        buttons: list[list[dict[str, str]]] = []
+        for idx, it in enumerate(items[:8], 1):
+            reason = str((it.get("messages") or [""])[0])[:90]
+            svc_up = it["service"].upper()
+            lines.append(
+                f"\n<b>{idx}. [{svc_up}] {html.escape(it['title'])}</b> ({it['size_gb']:.2f} GB)\n"
+                f"   <code>{html.escape(it['release_title'][:80])}</code>"
+                + (f"\n   <i>{html.escape(reason)}</i>" if reason else "")
+            )
+            tok = self._new_wizard_token(it)
+            buttons.append(
+                [{"text": f"📥 Importálás #{idx}: {it['title'][:28]}", "callback_data": f"mimp:{tok}"}]
+            )
+        await self.send_message(
+            chat_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons}
+        )
 
     async def _send_plex_stats(self, chat_id: int) -> None:
         """Send live active Plex streams + 30-day per-user usage stats in crisp Heimdall-style format."""
