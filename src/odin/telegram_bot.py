@@ -744,6 +744,7 @@ class OdinTelegramBot:
                 continue
             tmdb_id = int(item.get("tmdb_id") or 0)
             title = str(item.get("title") or "Ismeretlen")
+            title_hu = str(item.get("title_hu") or "").strip()
             year = str(item.get("release_date") or "")[:4]
             lib_status = str(item.get("library_status") or "not_in_library")
             icon = "🎬" if mtype == "movie" else "📺"
@@ -755,6 +756,7 @@ class OdinTelegramBot:
                     "media_type": mtype,
                     "tmdb_id": tmdb_id,
                     "title": title,
+                    "title_hu": title_hu,
                     "year": year,
                     "library_status": lib_status,
                     "quality_hint": quality_hint,
@@ -762,7 +764,8 @@ class OdinTelegramBot:
                     "all_seasons": [],
                 }
             )
-            label = f"{icon} {title} ({year}){suffix}"[:60]
+            display_title = f"{title} ({title_hu})" if title_hu and title_hu.lower() != title.lower() else title
+            label = f"{icon} {display_title} ({year}){suffix}"[:60]
             buttons.append([{"text": label, "callback_data": f"wp:{tok}"}])
 
         if not buttons:
