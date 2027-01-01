@@ -9,6 +9,7 @@ Safety invariants ("Loki's Chains"):
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -446,23 +447,38 @@ class LokiCleaner:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Measure disk free space AFTER deletion
-        after_free: float | None = None
-        try:
-            ov_after = await self.mcp.call_tool("media_server_overview", {})
-            after_free = _extract_disk_stats(ov_after).get("pool_free_gb")
-        except Exception:  # noqa: BLE001
-            pass
+        # Wait for MergerFS / qBittorrent async unlink to settle before reading after_free_gb
+        est_freed = float(plan.get("estimated_freed_gb") or 0.0)
+        after_free: float | None = before_free
+        prev_sample: float | None = before_free
+        for _ in range(5):
+            await asyncio.sleep(3.0)
+            try:
+                ov_after = await self.mcp.call_tool("media_server_overview", {})
+                cur = _extract_disk_stats(ov_after).get("pool_free_gb")
+                if cur is not None:
+                    after_free = cur
+                    if prev_sample is not None and before_free is not None:
+                        gained = cur - before_free
+                        delta = cur - prev_sample
+                        # Stop polling early once full expected size is freed or disk stopped changing after gaining
+                        if (est_freed > 0 and gained >= est_freed * 0.9) or (gained > 0.5 and abs(delta) < 0.05):
+                            break
+                    prev_sample = cur
+            except Exception:  # noqa: BLE001
+                break
 
         actual_freed = (
             round(after_free - before_free, 2)
             if (before_free is not None and after_free is not None)
             else None
         )
+        freed_display = actual_freed if (actual_freed is not None and actual_freed >= est_freed * 0.5) else est_freed
 
         plan["status"] = "executed" if not errors else "partial"
         plan["approved_by"] = approved_by
         plan["actual_freed_gb"] = actual_freed
+        plan["estimated_freed_gb"] = est_freed
         self.memory.set_kv(f"loki_plan:{plan_id}", plan)
         if plan.get("media_request_id") is not None and not errors:
             self.memory.mark_media_request_status(int(plan["media_request_id"]), "deleted")
@@ -472,7 +488,7 @@ class LokiCleaner:
             source="loki",
             title=f"Loki törlés végrehajtva (#{plan_id}): {plan['query']}",
             details="; ".join(deleted_items + errors),
-            action_taken=f"Jóváhagyta: {approved_by} | Felszabadult: {actual_freed} GB",
+            action_taken=f"Jóváhagyta: {approved_by} | Felszabadult: ~{freed_display} GB (mért: {actual_freed} GB)",
         )
 
         return {
@@ -483,4 +499,5 @@ class LokiCleaner:
             "before_free_gb": before_free,
             "after_free_gb": after_free,
             "actual_freed_gb": actual_freed,
+            "estimated_freed_gb": est_freed,
         }

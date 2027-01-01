@@ -1333,18 +1333,24 @@ class OdinTelegramBot:
                 lines.append(f"✅ {html.escape(d_item)}")
             for err in res.get("errors") or []:
                 lines.append(f"❌ {html.escape(err)}")
-            if res.get("actual_freed_gb") is not None:
-                lines.append(
-                    f"\n💾 <b>Ténylegesen felszabadult hely: +{res['actual_freed_gb']} GB</b> "
-                    f"(most szabad: {res.get('after_free_gb')} GB)"
-                )
+            est_gb = float(res.get("estimated_freed_gb") or plan_obj.get("estimated_freed_gb") or 0.0)
+            act_gb = res.get("actual_freed_gb")
+            if act_gb is not None and (est_gb <= 0 or float(act_gb) >= est_gb * 0.5):
+                freed_line = f"+{act_gb} GB"
+            elif est_gb > 0:
+                freed_line = f"~{est_gb} GB (MergerFS még ürít; eddig mérve: +{act_gb if act_gb is not None else 0} GB)"
+            else:
+                freed_line = f"+{act_gb if act_gb is not None else 0} GB"
+            lines.append(
+                f"\n💾 <b>Felszabadult hely: {freed_line}</b> "
+                f"(most szabad: {res.get('after_free_gb')} GB)"
+            )
             await self.edit_message(chat_id, msg_id, "\n".join(lines))
             if not is_admin:
                 owner_lbl = html.escape(str(plan_obj.get("owner_name") or user_record.get("display_name") or uid))
-                freed_s = f"+{res['actual_freed_gb']} GB" if res.get("actual_freed_gb") is not None else "?"
                 await self.notify_admins(
                     f"🗑️ <b>Önkiszolgáló törlés ({owner_lbl}):</b> "
-                    f"{html.escape(str(plan_obj.get('query', '?')))} ({freed_s})"
+                    f"{html.escape(str(plan_obj.get('query', '?')))} ({freed_line})"
                 )
             return
 
